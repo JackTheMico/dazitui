@@ -55,6 +55,35 @@ impl From<io::Error> for DbError {
     }
 }
 
+/// 会话类型：普通跟打或赛后专项练习。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionKind {
+    /// 普通跟打（计入统计与排行榜）。
+    #[default]
+    Normal,
+    /// 赛后专项练习（可回看，但不计入 WPM 趋势、准确率、全局汇总与排行榜）。
+    Drill,
+}
+
+impl SessionKind {
+    /// 持久化用的字符串标识。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Drill => "drill",
+        }
+    }
+
+    /// 从持久化字符串还原；未知值按普通跟打处理（向后兼容）。
+    pub fn from_db(value: &str) -> Self {
+        if value == "drill" {
+            Self::Drill
+        } else {
+            Self::Normal
+        }
+    }
+}
+
 /// 单场跟打练习记录。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionRecord {
@@ -73,6 +102,8 @@ pub struct SessionRecord {
     pub kps: f64,
     pub key_length: f64,
     pub total_strokes: u32,
+    /// 会话类型（普通跟打 / 专项练习）。
+    pub kind: SessionKind,
 }
 
 /// 赛文历史列表的排序方式；由 UI 的排序选项映射而来。
@@ -137,6 +168,7 @@ impl SessionRecord {
             kps,
             key_length,
             total_strokes: typed_chars,
+            kind: SessionKind::Normal,
         }
     }
 
@@ -173,7 +205,14 @@ impl SessionRecord {
             kps,
             key_length,
             total_strokes,
+            kind: SessionKind::Normal,
         }
+    }
+
+    /// 指定会话类型（链式调用）。
+    pub fn with_kind(mut self, kind: SessionKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     /// 从练习结算生成的 `Stats` 构造练习记录。
@@ -370,7 +409,8 @@ impl StatsDb {
                  input_scheme TEXT NOT NULL,
                  kps REAL NOT NULL DEFAULT 0.0,
                  key_length REAL NOT NULL DEFAULT 0.0,
-                 total_strokes INTEGER NOT NULL DEFAULT 0
+                 total_strokes INTEGER NOT NULL DEFAULT 0,
+                 kind TEXT NOT NULL DEFAULT 'normal'
              );
 
              CREATE TABLE IF NOT EXISTS error_records (
@@ -425,6 +465,11 @@ impl StatsDb {
             "ALTER TABLE sessions ADD COLUMN text_content TEXT NOT NULL DEFAULT ''",
             [],
         );
+        // ADR 0019：会话类型字段（旧库默认按普通跟打处理）。
+        let _ = self.conn.execute(
+            "ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'normal'",
+            [],
+        );
 
         // 清理历史异常与极端损坏记录（例如因输入法瞬间上屏导致 duration_secs < 0.5s 或 WPM/KPS 异常爆炸）
         let _ = self.conn.execute(
@@ -454,8 +499,8 @@ impl StatsDb {
             "INSERT INTO sessions (
                 id, created_at, duration_secs, wpm, accuracy,
                 correct_chars, wrong_chars, edits, typed_chars, text_title, text_content, input_scheme,
-                kps, key_length, total_strokes
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                kps, key_length, total_strokes, kind
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 session.id,
                 session.created_at,
@@ -472,6 +517,7 @@ impl StatsDb {
                 session.kps,
                 session.key_length,
                 session.total_strokes,
+                session.kind.as_str(),
             ],
         )?;
 
@@ -534,7 +580,7 @@ impl StatsDb {
         let mut stmt = self.conn.prepare(
             "SELECT id, created_at, duration_secs, wpm, accuracy,
                     correct_chars, wrong_chars, edits, typed_chars, text_title, text_content, input_scheme,
-                    kps, key_length, total_strokes
+                    kps, key_length, total_strokes, kind
              FROM sessions
              ORDER BY created_at ASC",
         )?;
@@ -556,6 +602,7 @@ impl StatsDb {
                 kps: row.get(12)?,
                 key_length: row.get(13)?,
                 total_strokes: row.get(14)?,
+                kind: SessionKind::from_db(&row.get::<_, String>(15)?),
             })
         })?;
 
@@ -571,7 +618,7 @@ impl StatsDb {
         let mut stmt = self.conn.prepare(
             "SELECT id, created_at, duration_secs, wpm, accuracy,
                     correct_chars, wrong_chars, edits, typed_chars, text_title, text_content, input_scheme,
-                    kps, key_length, total_strokes
+                    kps, key_length, total_strokes, kind
              FROM sessions
              ORDER BY created_at DESC
              LIMIT ?1",
@@ -594,6 +641,7 @@ impl StatsDb {
                 kps: row.get(12)?,
                 key_length: row.get(13)?,
                 total_strokes: row.get(14)?,
+                kind: SessionKind::from_db(&row.get::<_, String>(15)?),
             })
         })?;
 
@@ -626,6 +674,7 @@ impl StatsDb {
                         ROWS BETWEEN {preceding} PRECEDING AND CURRENT ROW
                     ) AS rolling_wpm
              FROM sessions
+             WHERE kind = 'normal'
              ORDER BY created_at ASC"
         );
 
@@ -673,6 +722,7 @@ impl StatsDb {
                         ROWS BETWEEN {preceding} PRECEDING AND CURRENT ROW
                     ) AS rolling_kps
              FROM sessions
+             WHERE kind = 'normal'
              ORDER BY created_at ASC"
         );
 
@@ -734,7 +784,7 @@ impl StatsDb {
         let sql = format!(
             "SELECT id, created_at, duration_secs, wpm, accuracy,
                     correct_chars, wrong_chars, edits, typed_chars, text_title, text_content,
-                    input_scheme, kps, key_length, total_strokes
+                    input_scheme, kps, key_length, total_strokes, kind
              FROM sessions
              WHERE (?1 IS NULL OR created_at >= ?1)
                AND (?2 IS NULL OR created_at < ?2)
@@ -762,6 +812,7 @@ impl StatsDb {
                     kps: row.get(12)?,
                     key_length: row.get(13)?,
                     total_strokes: row.get(14)?,
+                    kind: SessionKind::from_db(&row.get::<_, String>(15)?),
                 })
             },
         )?;
@@ -772,10 +823,15 @@ impl StatsDb {
         Ok((sessions, total))
     }
 
-    /// 获取全局概览统计。
+    /// 获取全局概览统计（排除专项练习）。
     pub fn get_global_summary(&self) -> Result<GlobalStatsSummary, DbError> {
         let mut summary = GlobalStatsSummary::default();
-        let total = self.get_session_count()?;
+        let total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE kind = 'normal'",
+            [],
+            |row| row.get(0),
+        )?;
+        let total = total as usize;
         if total == 0 {
             return Ok(summary);
         }
@@ -795,7 +851,8 @@ impl StatsDb {
                 COALESCE(AVG(kps), 0.0),
                 COALESCE(AVG(key_length), 0.0),
                 COALESCE(SUM(total_strokes), 0)
-             FROM sessions",
+             FROM sessions
+             WHERE kind = 'normal'",
             [],
             |row| {
                 summary.total_duration_secs = row.get(0)?;
@@ -818,7 +875,8 @@ impl StatsDb {
             .conn
             .query_row(
                 "SELECT AVG(wpm) FROM (
-                     SELECT wpm FROM sessions ORDER BY created_at DESC LIMIT 10
+                     SELECT wpm FROM sessions WHERE kind = 'normal'
+                     ORDER BY created_at DESC LIMIT 10
                  )",
                 [],
                 |row| row.get(0),
@@ -970,7 +1028,10 @@ impl StatsDb {
     }
 
     /// 获取指定文件的分章赛文断点进度。
-    pub fn get_chapter_progress(&self, file_path: &str) -> Result<Option<ChapterProgress>, DbError> {
+    pub fn get_chapter_progress(
+        &self,
+        file_path: &str,
+    ) -> Result<Option<ChapterProgress>, DbError> {
         let mut stmt = self.conn.prepare(
             "SELECT file_path, chapter_index, char_offset, total_chars, updated_at
              FROM chapter_progress WHERE file_path = ?1",
@@ -1260,8 +1321,18 @@ mod tests {
         let mut db = StatsDb::open_in_memory().expect("in-memory db create");
         assert_eq!(db.get_session_count().unwrap(), 0);
 
-        let session =
-            SessionRecord::new(60.0, 85.5, 0.98, 120, 2, 1, 122, "常用单字前五百", "世界上下四方叫做'宇'，古往今来叫做'宙'。", "虎码");
+        let session = SessionRecord::new(
+            60.0,
+            85.5,
+            0.98,
+            120,
+            2,
+            1,
+            122,
+            "常用单字前五百",
+            "世界上下四方叫做'宇'，古往今来叫做'宙'。",
+            "虎码",
+        );
         let errors = vec![
             ErrorRecordItem::new(
                 &session.id,
@@ -1333,11 +1404,33 @@ mod tests {
     fn test_stats_db_sanitizes_and_ignores_extreme_outliers() {
         let mut db = StatsDb::open_in_memory().unwrap();
         // 正常记录：60s, 100 WPM
-        let normal = SessionRecord::new(60.0, 100.0, 0.98, 100, 2, 1, 102, "正常练习", "这是一段正常的练习内容。", "全拼");
+        let normal = SessionRecord::new(
+            60.0,
+            100.0,
+            0.98,
+            100,
+            2,
+            1,
+            102,
+            "正常练习",
+            "这是一段正常的练习内容。",
+            "全拼",
+        );
         db.insert_session_full(&normal, &[], &[]).unwrap();
 
         // 异常记录：0.0002s, 579433 WPM
-        let corrupted = SessionRecord::new(0.0002, 579433.0, 1.0, 2, 0, 0, 2, "自由发文", "测试内容。", "全拼");
+        let corrupted = SessionRecord::new(
+            0.0002,
+            579433.0,
+            1.0,
+            2,
+            0,
+            0,
+            2,
+            "自由发文",
+            "测试内容。",
+            "全拼",
+        );
         db.insert_session_full(&corrupted, &[], &[]).unwrap();
 
         // 验证异常记录被忽略，未写入数据库
@@ -1352,8 +1445,18 @@ mod tests {
     fn test_rolling_wpm_calculation() {
         let mut db = StatsDb::open_in_memory().unwrap();
         for i in 1..=5 {
-            let mut s =
-                SessionRecord::new(60.0, (i * 10) as f64, 0.99, 100, 0, 0, 100, "test", "测试内容...", "全拼");
+            let mut s = SessionRecord::new(
+                60.0,
+                (i * 10) as f64,
+                0.99,
+                100,
+                0,
+                0,
+                100,
+                "test",
+                "测试内容...",
+                "全拼",
+            );
             s.created_at = format!("2026-08-24 10:00:0{i}");
             db.insert_session_full(&s, &[], &[]).unwrap();
         }
@@ -1413,7 +1516,18 @@ mod tests {
     #[test]
     fn test_db_worker_async_pipeline() {
         let (worker, shared_db) = DbWorker::start_in_memory().unwrap();
-        let session = SessionRecord::new(50.0, 92.0, 0.99, 100, 1, 0, 101, "异步测试", "异步测试内容。", "虎码");
+        let session = SessionRecord::new(
+            50.0,
+            92.0,
+            0.99,
+            100,
+            1,
+            0,
+            101,
+            "异步测试",
+            "异步测试内容。",
+            "虎码",
+        );
         worker
             .send(DbTask::SaveSession {
                 session,
@@ -1434,7 +1548,18 @@ mod tests {
     #[test]
     fn test_delete_mistyped_char_and_word() {
         let mut db = StatsDb::open_in_memory().unwrap();
-        let session = SessionRecord::new(60.0, 80.0, 0.95, 100, 5, 2, 105, "测试文章", "你好，世界。", "全拼");
+        let session = SessionRecord::new(
+            60.0,
+            80.0,
+            0.95,
+            100,
+            5,
+            2,
+            105,
+            "测试文章",
+            "你好，世界。",
+            "全拼",
+        );
         let errors = vec![
             ErrorRecordItem::new(
                 &session.id,
@@ -1494,7 +1619,18 @@ mod tests {
     #[test]
     fn test_mistyped_punctuation_filtering() {
         let mut db = StatsDb::open_in_memory().unwrap();
-        let session = SessionRecord::new(60.0, 80.0, 0.95, 100, 5, 2, 105, "测试文章", "你好，世界。", "全拼");
+        let session = SessionRecord::new(
+            60.0,
+            80.0,
+            0.95,
+            100,
+            5,
+            2,
+            105,
+            "测试文章",
+            "你好，世界。",
+            "全拼",
+        );
         let errors = vec![
             ErrorRecordItem::new(
                 &session.id,
@@ -1565,7 +1701,10 @@ mod tests {
         db.save_chapter_progress(&progress).unwrap();
 
         // 读取进度
-        let loaded = db.get_chapter_progress(file_path).unwrap().expect("应存在进度");
+        let loaded = db
+            .get_chapter_progress(file_path)
+            .unwrap()
+            .expect("应存在进度");
         assert_eq!(loaded, progress);
 
         // 更新进度
@@ -1577,11 +1716,51 @@ mod tests {
             updated_at: "2026-09-19T17:30:00Z".to_string(),
         };
         db.save_chapter_progress(&updated).unwrap();
-        let loaded2 = db.get_chapter_progress(file_path).unwrap().expect("应存在更新后进度");
+        let loaded2 = db
+            .get_chapter_progress(file_path)
+            .unwrap()
+            .expect("应存在更新后进度");
         assert_eq!(loaded2, updated);
 
         // 删除进度
         db.delete_chapter_progress(file_path).unwrap();
         assert_eq!(db.get_chapter_progress(file_path).unwrap(), None);
+    }
+
+    #[test]
+    fn test_drill_sessions_are_persisted_but_excluded_from_stats() {
+        let mut db = StatsDb::open_in_memory().unwrap();
+        let normal = SessionRecord::new(60.0, 80.0, 0.98, 80, 1, 0, 81, "普通赛文", "正文", "全拼");
+        db.insert_session_full(&normal, &[], &[]).unwrap();
+
+        let drill = SessionRecord::new(30.0, 20.0, 1.0, 10, 0, 0, 10, "专项练习", "词卡", "全拼")
+            .with_kind(SessionKind::Drill);
+        db.insert_session_full(&drill, &[], &[]).unwrap();
+
+        // 历史可回看两类记录
+        let (history, total) = db
+            .get_session_history_page(None, None, SessionHistorySort::NewestFirst, 0, 10)
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(
+            history
+                .iter()
+                .filter(|s| s.kind == SessionKind::Drill)
+                .count(),
+            1
+        );
+
+        // 全局汇总与 WPM 趋势排除专项练习
+        let summary = db.get_global_summary().unwrap();
+        assert_eq!(summary.total_sessions, 1);
+        assert_eq!(summary.best_wpm, 80.0);
+        assert_eq!(summary.avg_wpm, 80.0);
+
+        let trend = db.get_rolling_wpm_history(3).unwrap();
+        assert_eq!(trend.len(), 1);
+        assert_eq!(trend[0].1, 80.0);
+
+        // 总数仍统计全部记录（用于历史分页）
+        assert_eq!(db.get_session_count().unwrap(), 2);
     }
 }

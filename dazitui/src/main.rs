@@ -8,34 +8,36 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use dazitui_core::ThemePreset;
+use dazitui_core::font16::{glyph_for_char_or_fallback, render_glyph_braille};
 use dazitui_core::normalize_online_content;
 use dazitui_core::{
     ApiClient, ApiError, AuthSession, BUILTIN_SETS, BookCatalog, BuiltinProgress, BuiltinSet,
     ChapterProgress, CharStatus, CodeHint, CompetitionRank, CompetitionRankRow, CompetitionType,
-    DbTask, DbWorker, ErrorRecordItem, ErrorType, HandPrefixStyle, HeatmapLayout, HintCell,
-    HintHand, KeyboardMode, KeypressRecordItem, LoadError, LoadOptions, OxCupClient,
-    OxCupScoreEntry, RankColumnConfig, RankColumnId, Rgb, SchemeDict, SchemeInfo, Session,
-    SessionHistorySort, SessionRecord, Settings, SettingsStore, Stats, StatsDb, Text, TextSource,
-    Theme, TigerCupClient, TigerDraft, TigerDraftStore, TigerLeaderboardEntry, TokenStore,
-    build_tiger_payload, detect_and_parse_book, discover_schemes_default, env_credentials,
-    format_ox_share_text, format_stats_share_text, format_tiger_share_text, format_time,
-    hand_of_code_with, hint_cell_widths, hint_cell_widths_with, is_auth_failure, key_accuracy_pct,
-    kongming_1hit_hint, kongming_1hit_word_hint, kongming_all_1hit_word_hint,
-    layout_code_hint_line, layout_code_hint_line_with, load_builtin_text,
-    load_builtin_text_shuffled, load_text_from_clipboard, load_text_from_file,
-    load_text_from_string, lttb_downsample, normalize_scheme_to_id, osc52_clipboard,
-    pack_words_by_width, prewarm_segmenter, resolve_scheme_path_via_discovery, save_text_to_file,
-    today_ymd, utc_days_now, utc_ymd_from_days, word_ratio_pct,
+    DbTask, DbWorker, DrillWord, ErrorRecordItem, ErrorType, HandPrefixStyle, HeatmapLayout,
+    HintCell, HintHand, KeyboardMode, KeypressRecordItem, LoadError, LoadOptions, OxCupClient,
+    OxCupScoreEntry, PROFILE_NAME_MAX_CHARS, RankColumnConfig, RankColumnId, Rgb, SchemeDict,
+    SchemeInfo, Session, SessionHistorySort, SessionKind, SessionRecord, Settings, SettingsStore,
+    Stats, StatsDb, Text, TextSource, Theme, TigerCupClient, TigerDraft, TigerDraftStore,
+    TigerLeaderboardEntry, TokenStore, build_tiger_payload, detect_and_parse_book,
+    discover_schemes_default, env_credentials, format_ox_share_text, format_stats_share_text,
+    format_tiger_share_text, format_time, hand_of_code_with, hint_cell_widths,
+    hint_cell_widths_with, is_auth_failure, key_accuracy_pct, kongming_1hit_hint,
+    kongming_1hit_word_hint, kongming_all_1hit_word_hint, layout_code_hint_line,
+    layout_code_hint_line_with, load_builtin_text, load_builtin_text_shuffled,
+    load_text_from_clipboard, load_text_from_file, load_text_from_string, lttb_downsample,
+    normalize_scheme_to_id, osc52_clipboard, pack_words_by_width, prewarm_segmenter,
+    resolve_scheme_path_via_discovery, save_text_to_file, today_ymd, utc_days_now,
+    utc_ymd_from_days, word_ratio_pct,
 };
-use dazitui_core::font16::{glyph_for_char_or_fallback, render_glyph_braille};
-
 
 /// 方案源文件热监控封装（issue #91 / #93），基于 `notify`。
 mod scheme_watcher;
 
+/// 系统明暗模式跟随（GSettings `org.gnome.desktop.interface color-scheme`）。
+mod system_theme;
+
 /// Linux 物理键盘按键监听封装（用于串击方案输入法组字按键实时点亮）。
 mod evdev_listener;
-
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -254,12 +256,12 @@ impl SessionFilter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SessionSortBy {
     #[default]
-    DateDesc,   // 日期降序（最新在前）
-    DateAsc,    // 日期升序（最早在前）
-    WpmDesc,    // 速度降序（最快在前）
-    WpmAsc,     // 速度升序（最慢在前）
+    DateDesc, // 日期降序（最新在前）
+    DateAsc,      // 日期升序（最早在前）
+    WpmDesc,      // 速度降序（最快在前）
+    WpmAsc,       // 速度升序（最慢在前）
     DurationDesc, // 时长降序（最长在前）
-    DurationAsc, // 时长升序（最短在前）
+    DurationAsc,  // 时长升序（最短在前）
 }
 
 impl SessionSortBy {
@@ -540,7 +542,6 @@ struct OnlineRankState {
     error: Option<String>,
 }
 
-
 /// 在线排行榜「自定义列」弹窗：列出四列并支持勾选显隐。
 #[derive(Debug, Default)]
 struct RankColumnModal {
@@ -575,7 +576,9 @@ fn rank_column_modal_input(
             let visible = config.is_visible(id);
             config.set_visible(id, !visible);
         }
-        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => return RankColumnModalAction::Close,
+        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+            return RankColumnModalAction::Close;
+        }
         _ => {}
     }
     RankColumnModalAction::None
@@ -602,6 +605,8 @@ enum AppState {
     Settings,
     /// 统计视图：速度趋势图、键位热力图与错字排行榜。
     Stats(StatsViewState),
+    /// 赛后专项练习小结：全部毕业或提前结束后展示，可重练或返回成绩视图。
+    DrillSummary,
     /// 赞赏与支持视图：展示微信与支付宝二维码。
     Sponsor,
     /// 在线排行榜视图：三个比赛 Tab（极速杯/锦标赛/键神杯）的独立榜单，后台非阻塞拉取。
@@ -612,6 +617,48 @@ enum AppState {
         deadline: Instant,
         source: CountdownSource,
     },
+}
+
+/// 赛后专项练习进行中的状态。
+///
+/// 训练期间临时把 `App.text` / `App.session` 替换为当前词卡，
+/// 以复用既有的输入通道、编码提示与虚拟键盘渲染；结束时从快照恢复成绩视图。
+struct DrillState {
+    /// 进入专项练习前的赛文。
+    original_text: Text,
+    /// 进入前的成绩视图快照。
+    original_stats: Stats,
+    original_upload: UploadState,
+    original_elapsed: Duration,
+    /// 待练词（首轮顺序）。
+    words: Vec<DrillWord>,
+    /// 当前轮未毕业词在 `words` 中的下标队列。
+    queue: Vec<usize>,
+    /// 已完成的轮数（从 1 开始）。
+    round: usize,
+    /// 已毕业词数。
+    graduated: usize,
+    /// 已毕业词累计字数（平均词速用）。
+    graduated_chars: usize,
+    /// 专项练习开始时刻。
+    started_at: Instant,
+    /// 累计击数。
+    total_strokes: u32,
+    /// 累计回改次数。
+    total_edits: u32,
+    /// 累计录入字数。
+    typed_chars: u32,
+    /// 累计错字。
+    wrong_chars: u32,
+    /// 累计按键频次。
+    key_counts: HashMap<String, u32>,
+}
+
+impl DrillState {
+    /// 当前词卡对应的词。
+    fn current_word(&self) -> Option<&DrillWord> {
+        self.queue.first().and_then(|&idx| self.words.get(idx))
+    }
 }
 
 /// 分章赛文目录交互状态。
@@ -726,19 +773,24 @@ enum CountdownSource {
 
 /// 设置视图焦点项下标。
 const FOCUS_THEME: usize = 0;
-const FOCUS_RATIO: usize = 1;
-const FOCUS_BOLD: usize = 2;
-const FOCUS_KEYBOARD: usize = 3;
-const FOCUS_SCHEME: usize = 4;
-const FOCUS_INPUT_METHOD: usize = 5;
-const FOCUS_GROUP_SIZE: usize = 6;
-const FOCUS_CODE_HINT: usize = 7;
-const FOCUS_MONITOR_SCHEME: usize = 8;
-const FOCUS_TARGET_KPS: usize = 9;
-const FOCUS_TARGET_WPM: usize = 10;
-const FOCUS_RETRY_SHUFFLE: usize = 11;
+const FOCUS_FOLLOW_SYSTEM: usize = 1;
+const FOCUS_RATIO: usize = 2;
+const FOCUS_BOLD: usize = 3;
+const FOCUS_KEYBOARD: usize = 4;
+const FOCUS_SCHEME: usize = 5;
+const FOCUS_INPUT_METHOD: usize = 6;
+const FOCUS_GROUP_SIZE: usize = 7;
+const FOCUS_CODE_HINT: usize = 8;
+const FOCUS_MONITOR_SCHEME: usize = 9;
+const FOCUS_TARGET_KPS: usize = 10;
+const FOCUS_TARGET_WPM: usize = 11;
+const FOCUS_RETRY_SHUFFLE: usize = 12;
+const FOCUS_PROFILE: usize = 13;
 /// 设置视图焦点项总数。
-const SETTINGS_FOCUS_COUNT: usize = 12;
+const SETTINGS_FOCUS_COUNT: usize = 14;
+
+/// 默认配置档的显示名称（未启用任何具名配置档）。
+const PROFILE_DEFAULT_LABEL: &str = "默认";
 
 /// 成绩视图「错字时间线」一屏最多可见的错字条数（超出部分滚动查看）。
 const ERROR_TIMELINE_VISIBLE: usize = 8;
@@ -930,7 +982,6 @@ fn input_method_display_label(app: &App) -> String {
     input_method_label(&app.discovered, &app.settings.input_method)
 }
 
-
 /// 功能栏可导航菜单项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarMenuItem {
@@ -968,7 +1019,6 @@ const SIDEBAR_MENU_ITEMS: &[SidebarMenuItem] = &[
     SidebarMenuItem::Login,
     SidebarMenuItem::LoginTiger,
 ];
-
 
 /// 成绩视图里的成绩上传状态（在线赛文完成跟打后自动上传）。
 #[derive(Debug, Clone, PartialEq)]
@@ -1298,7 +1348,11 @@ struct App {
     settings: Settings,
     /// 设置持久化存储。
     settings_store: SettingsStore,
-    /// 设置视图当前焦点项（FOCUS_THEME/FOCUS_RATIO/FOCUS_BOLD/FOCUS_KEYBOARD/FOCUS_SCHEME/FOCUS_INPUT_METHOD）。
+    /// 系统明暗模式监视器（仅生产入口初始化；测试注入的 App 为 `None`）。
+    system_theme: Option<system_theme::SystemThemeWatcher>,
+    /// 最近一次读取到的系统明暗模式。
+    system_scheme: Option<system_theme::ColorScheme>,
+    /// 设置视图当前焦点项（FOCUS_THEME/FOCUS_FOLLOW_SYSTEM/FOCUS_RATIO/FOCUS_BOLD/FOCUS_KEYBOARD/FOCUS_SCHEME/FOCUS_INPUT_METHOD）。
     settings_focus: usize,
     /// 成绩视图「错字时间线」当前选中项下标（每次进入成绩视图重置为 0）。
     error_point_selected: usize,
@@ -1364,6 +1418,12 @@ struct App {
     group_start_accumulated_elapsed: Duration,
     /// 目标未达标提示信息（展示在对照区底部，敲击任意键开始重试时清除）。
     target_failure_notice: Option<String>,
+    /// 赛后专项练习进行中状态（`Some` = 专项练习中或小结）。
+    drill: Option<DrillState>,
+    /// 最近一次专项练习的待练词缓存（返回成绩视图后再次按 e 直接复用）。
+    drill_cache: Option<Vec<DrillWord>>,
+    /// 成绩视图临时提示（如本场没有待练词）。
+    drill_notice: Option<String>,
 }
 
 /// 后台异步方案加载的一次性结果回传。
@@ -1543,22 +1603,14 @@ impl RankLoader {
                 RankTab::Jisu => client.get_competition_rank(CompetitionType::Jisu, &date),
                 RankTab::Jinbiao => client.get_competition_rank(CompetitionType::Jinbiao, &date),
                 RankTab::Jianshen => client.get_competition_rank(CompetitionType::Jianshen, &date),
-                RankTab::TigerCup => {
-                    tiger_client.get_leaderboard(&date, 50).map(|entries| {
-                        tiger_entries_to_rank(entries, my_username.as_deref(), &date)
-                    })
-                }
-                RankTab::OxCup => {
-                    ox_client.get_leaderboard(&date).map(|entries| {
-                        ox_entries_to_rank(entries, my_username.as_deref(), &date)
-                    })
-                }
+                RankTab::TigerCup => tiger_client
+                    .get_leaderboard(&date, 50)
+                    .map(|entries| tiger_entries_to_rank(entries, my_username.as_deref(), &date)),
+                RankTab::OxCup => ox_client
+                    .get_leaderboard(&date)
+                    .map(|entries| ox_entries_to_rank(entries, my_username.as_deref(), &date)),
             };
-            let _ = sender.send(RankLoadResult {
-                tab,
-                date,
-                result,
-            });
+            let _ = sender.send(RankLoadResult { tab, date, result });
         });
     }
 }
@@ -1585,7 +1637,6 @@ struct LoginForm {
     error: Option<String>,
 }
 
-
 /// 登录模态框按键动作。
 #[derive(Debug, PartialEq, Eq)]
 enum LoginAction {
@@ -1603,6 +1654,8 @@ enum TextSettingTarget {
     TargetKps,
     /// 单字目标速度（WPM，ADR 0015）。
     TargetWpm,
+    /// 配置档名称（空串表示切回默认档）。
+    Profile,
 }
 
 /// 文本设置模态框按键动作。
@@ -1629,7 +1682,9 @@ impl TextSettingModal {
         let is_preset = match target {
             TextSettingTarget::Scheme => current == SCHEME_CUSTOM,
             TextSettingTarget::InputMethod => current == INPUT_METHOD_CUSTOM,
-            TextSettingTarget::TargetKps | TextSettingTarget::TargetWpm => false,
+            TextSettingTarget::TargetKps
+            | TextSettingTarget::TargetWpm
+            | TextSettingTarget::Profile => false,
         };
         let prefill = if is_preset {
             String::new()
@@ -1647,6 +1702,7 @@ impl TextSettingModal {
         match self.target {
             TextSettingTarget::Scheme => 128,
             TextSettingTarget::InputMethod => Settings::INPUT_METHOD_MAX_CHARS,
+            TextSettingTarget::Profile => PROFILE_NAME_MAX_CHARS,
             // 目标门槛最长形如 `500.0`，留出余量即可。
             TextSettingTarget::TargetKps | TextSettingTarget::TargetWpm => 8,
         }
@@ -1670,6 +1726,7 @@ impl TextSettingModal {
         match self.target {
             TextSettingTarget::Scheme => self.input.trim().to_string(),
             TextSettingTarget::InputMethod => Settings::clamp_input_method(&self.input),
+            TextSettingTarget::Profile => self.input.trim().to_string(),
             // 数值门槛原样提交，由 App 层按 `Settings::parse_target` 解析（ADR 0015 D4）。
             TextSettingTarget::TargetKps | TextSettingTarget::TargetWpm => {
                 self.input.trim().to_string()
@@ -1684,13 +1741,32 @@ impl App {
             .name("dazitui-prewarm".into())
             .spawn(prewarm_segmenter)
             .ok();
-        Self::new_with(
+        let mut app = Self::new_with(
             text,
             TokenStore::with_default_path(),
             ApiClient::new(),
             SettingsStore::with_default_path(),
             DbWorker::start(StatsDb::default_path()).ok(),
-        )
+        );
+        app.init_system_theme();
+        app
+    }
+
+    /// 初始化系统明暗模式跟随：读取一次当前模式，并启动后台轮询。
+    fn init_system_theme(&mut self) {
+        let watcher = system_theme::SystemThemeWatcher::new();
+        self.system_scheme = watcher.initial();
+        self.system_theme = Some(watcher);
+    }
+
+    /// 消费后台监视线程投递的系统模式变化（非阻塞）。
+    fn poll_system_theme(&mut self) {
+        let Some(watcher) = self.system_theme.as_ref() else {
+            return;
+        };
+        if let Some(scheme) = watcher.try_recv() {
+            self.system_scheme = Some(scheme);
+        }
     }
 
     /// 指定 token 存储、API 客户端与设置存储（测试注入；生产用 `new`）。
@@ -1722,7 +1798,9 @@ impl App {
                 settings.group_size as usize,
             )
         };
-        if let TextSource::Builtin { set } = text.source && !set.is_words() {
+        if let TextSource::Builtin { set } = text.source
+            && !set.is_words()
+        {
             session.set_targets(settings.target_kps, settings.target_wpm);
             session.set_retry_shuffle(settings.retry_shuffle);
         }
@@ -1778,6 +1856,8 @@ impl App {
             ox_error: None,
             settings,
             settings_store,
+            system_theme: None,
+            system_scheme: None,
             settings_focus: FOCUS_THEME,
             builtin_shuffle: false,
             builtin_preview: None,
@@ -1806,6 +1886,9 @@ impl App {
             sponsor_state: RefCell::new(None),
             group_start_accumulated_elapsed: Duration::ZERO,
             target_failure_notice: None,
+            drill: None,
+            drill_cache: None,
+            drill_notice: None,
         };
         app.reload_scheme_dict();
         app
@@ -1910,6 +1993,68 @@ impl App {
     fn enter_settings(&mut self) {
         self.discovered = discover_schemes_default();
         self.state = AppState::Settings;
+    }
+
+    /// 当前配置档的显示名称（未启用具名配置档时为「默认」）。
+    fn profile_label(&self) -> String {
+        self.settings_store
+            .profile()
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| PROFILE_DEFAULT_LABEL.to_string())
+    }
+
+    /// 在「默认」与已存在的具名配置档之间循环切换。
+    fn cycle_profile(&mut self, forward: bool) {
+        let mut options: Vec<Option<String>> = vec![None];
+        options.extend(self.settings_store.list_profiles().into_iter().map(Some));
+        let current = self.settings_store.profile().map(|p| p.to_string());
+        let idx = options.iter().position(|o| *o == current).unwrap_or(0);
+        let len = options.len();
+        let next = if forward {
+            (idx + 1) % len
+        } else {
+            (idx + len - 1) % len
+        };
+        let target = options.into_iter().nth(next).flatten();
+        self.switch_profile(target.as_deref());
+    }
+
+    /// 切换配置档：先落盘当前档，再切换并加载目标档设置，最后应用到当前界面。
+    ///
+    /// `name` 为空串/`None`/非法时切回默认档。
+    fn switch_profile(&mut self, name: Option<&str>) {
+        let target = name.and_then(SettingsStore::sanitize_profile_name);
+        if self.settings_store.profile() == target.as_deref() {
+            return;
+        }
+        let _ = self.settings_store.save(&self.settings);
+        let _ = self.settings_store.set_profile(target.as_deref());
+        let mut settings = self.settings_store.load();
+        settings.scheme = normalize_scheme_to_id(&settings.scheme);
+        if settings.scheme.is_empty()
+            && let Some(first) = self.discovered.first()
+        {
+            settings.scheme = first.id.clone();
+        }
+        self.settings = settings;
+        // 立即落盘，确保新建的空配置档也有实体文件（可被后续循环切换枚举到）。
+        let _ = self.settings_store.save(&self.settings);
+        self.apply_settings_after_profile_switch();
+    }
+
+    /// 配置档切换后把新设置同步到运行态（主题随每帧调色板即时生效，无需处理）。
+    fn apply_settings_after_profile_switch(&mut self) {
+        self.scheme_dict = None;
+        self.reload_scheme_dict();
+        self.rebuild_scheme_watcher();
+        self.refresh_builtin_preview();
+        self.rebuild_builtin_session_for_group_size();
+        self.sync_targets_to_session();
+        if let TextSource::Builtin { set } = self.text.source
+            && !set.is_words()
+        {
+            self.session.set_retry_shuffle(self.settings.retry_shuffle);
+        }
     }
 
     /// 根据当前选中的 `schema_id` 重新加载方案码表（异步、非阻塞）。
@@ -2141,7 +2286,11 @@ impl App {
                 };
                 // 仅当已渲染过（已知可见行数）且存在数据时夹紧；未渲染/空榜保持原行为。
                 let known = board.viewport_rows.get();
-                let rows = board.data.as_ref().map(|d| d.rank_result.len()).unwrap_or(0);
+                let rows = board
+                    .data
+                    .as_ref()
+                    .map(|d| d.rank_result.len())
+                    .unwrap_or(0);
                 if known > 0 && rows > 0 {
                     let max_scroll = rows.saturating_sub(known) as u16;
                     board.scroll = next.min(max_scroll);
@@ -2166,7 +2315,8 @@ impl App {
             self.scheme_reload_pending_at = None;
             return;
         }
-        if let (Some(watcher), Some(dict)) = (self.scheme_watcher.as_mut(), self.scheme_dict.as_ref())
+        if let (Some(watcher), Some(dict)) =
+            (self.scheme_watcher.as_mut(), self.scheme_dict.as_ref())
         {
             let paths: Vec<PathBuf> = dict.source_paths().to_vec();
             watcher.set_paths(&paths);
@@ -2262,7 +2412,11 @@ impl App {
                 } else {
                     self.palette().accent
                 };
-                let text = if on { "✓ 词提：开" } else { "✓ 词提：关" };
+                let text = if on {
+                    "✓ 词提：开"
+                } else {
+                    "✓ 词提：关"
+                };
                 return Some((text.to_string(), Style::default().fg(color)));
             }
         }
@@ -2307,14 +2461,39 @@ impl App {
         }
     }
 
+    /// 当前实际生效的主题预设：开启跟随时按系统明暗模式选边。
+    fn effective_theme(&self) -> ThemePreset {
+        let Some(scheme) = self
+            .system_scheme
+            .filter(|_| self.settings.follow_system_theme)
+        else {
+            return self.settings.theme;
+        };
+        let dark = scheme == system_theme::ColorScheme::Dark;
+        // 当前主题已处于系统模式对应的明暗侧时保持不变，尊重用户选的具体配色。
+        if dark != self.settings.theme.is_light() {
+            self.settings.theme
+        } else if dark {
+            ThemePreset::CatppuccinMocha
+        } else {
+            ThemePreset::CatppuccinLatte
+        }
+    }
+
     /// 当前主题的语义色板。
     fn theme(&self) -> Theme {
-        Theme::preset(self.settings.theme)
+        Theme::preset(self.effective_theme())
     }
 
     /// 当前主题调色板（ratatui-themes）。
     fn palette(&self) -> ThemePalette {
-        theme_palette(self.settings.theme)
+        theme_palette(self.effective_theme())
+    }
+
+    /// 切换「跟随系统深色模式」开关并即时持久化。
+    fn toggle_follow_system_theme(&mut self) {
+        self.settings.follow_system_theme = !self.settings.follow_system_theme;
+        let _ = self.settings_store.save(&self.settings);
     }
 
     /// 切换到下一主题并即时持久化。
@@ -2402,7 +2581,6 @@ impl App {
         });
         self.sidebar_notice = None;
     }
-
 
     /// 关闭登录模态框（不改变登录状态）。
     fn close_login(&mut self) {
@@ -2554,7 +2732,6 @@ impl App {
         }
     }
 
-
     /// 重打当前赛文：重置会话与计时。
     /// 若当前赛文为乱序版，重新打乱以获得新的随机排列。
     fn restart(&mut self) {
@@ -2570,8 +2747,11 @@ impl App {
             &wb,
             self.settings.group_size as usize,
         );
-        if let TextSource::Builtin { set } = self.text.source && !set.is_words() {
-            self.session.set_targets(self.settings.target_kps, self.settings.target_wpm);
+        if let TextSource::Builtin { set } = self.text.source
+            && !set.is_words()
+        {
+            self.session
+                .set_targets(self.settings.target_kps, self.settings.target_wpm);
             self.session.set_retry_shuffle(self.settings.retry_shuffle);
         }
         self.start = Instant::now();
@@ -2584,6 +2764,8 @@ impl App {
         self.live_keyboard.clear();
         self.state = AppState::Typing;
         self.browse_error = None;
+        self.drill_cache = None;
+        self.drill_notice = None;
     }
 
     /// 仅重建当前赛文会话与清状态，不重置计时、不切状态（供进入倒计时准备阶段）。
@@ -2600,8 +2782,11 @@ impl App {
             &wb,
             self.settings.group_size as usize,
         );
-        if let TextSource::Builtin { set } = self.text.source && !set.is_words() {
-            self.session.set_targets(self.settings.target_kps, self.settings.target_wpm);
+        if let TextSource::Builtin { set } = self.text.source
+            && !set.is_words()
+        {
+            self.session
+                .set_targets(self.settings.target_kps, self.settings.target_wpm);
             self.session.set_retry_shuffle(self.settings.retry_shuffle);
         }
         self.group_start_accumulated_elapsed = Duration::ZERO;
@@ -2609,6 +2794,8 @@ impl App {
         self.last_saved_completed = 0;
         self.live_keyboard.clear();
         self.browse_error = None;
+        self.drill_cache = None;
+        self.drill_notice = None;
     }
 
     /// 进入开始倒计时：准备会话并弹出 3-2-1 弹窗，倒计时结束后才真正开始计时。
@@ -2798,6 +2985,274 @@ impl App {
         }
     }
 
+    /// 从成绩视图进入赛后专项练习。
+    ///
+    /// 待练词来自本场错词与慢词；返回成绩视图后再次进入时复用上次提取结果。
+    fn start_drill(&mut self) {
+        if !matches!(self.state, AppState::Finished { .. }) {
+            return;
+        }
+        // 内置单字分组已有组门槛与重打机制，不提供赛后专项练习（ADR 0019 D1）。
+        if matches!(self.text.source, TextSource::Builtin { set } if !set.is_words()) {
+            self.drill_notice = Some("内置单字分组不提供专项练习".to_string());
+            return;
+        }
+        let words = match self.drill_cache.clone() {
+            Some(words) => words,
+            None => {
+                let boundaries = self.text.build_word_index().word_boundaries();
+                self.session.extract_drill_words(&boundaries)
+            }
+        };
+        if words.is_empty() {
+            self.drill_notice = Some("本场没有待练词，无需专项练习".to_string());
+            return;
+        }
+        self.drill_notice = None;
+        let AppState::Finished {
+            stats,
+            upload,
+            elapsed,
+        } = &self.state
+        else {
+            return;
+        };
+        let total = words.len();
+        self.drill = Some(DrillState {
+            original_text: self.text.clone(),
+            original_stats: stats.clone(),
+            original_upload: upload.clone(),
+            original_elapsed: *elapsed,
+            words,
+            queue: (0..total).collect(),
+            round: 1,
+            graduated: 0,
+            graduated_chars: 0,
+            started_at: Instant::now(),
+            total_strokes: 0,
+            total_edits: 0,
+            typed_chars: 0,
+            wrong_chars: 0,
+            key_counts: HashMap::new(),
+        });
+        self.load_drill_word();
+    }
+
+    /// 载入当前词卡：把跟打区切换为该词，重置本词计时。
+    fn load_drill_word(&mut self) {
+        let Some((word, position, total)) = self.drill.as_ref().and_then(|d| {
+            d.current_word().map(|w| {
+                (
+                    w.word.clone(),
+                    d.words.len() - d.queue.len() + 1,
+                    d.words.len(),
+                )
+            })
+        }) else {
+            return;
+        };
+        self.text = Text {
+            title: format!("专项练习 · {position}/{total}"),
+            content: word,
+            source: TextSource::Custom,
+            word_boundaries: None,
+            shuffled: false,
+        };
+        self.restart();
+    }
+
+    /// 处理专项练习中的按键（输入、回改与提前结束）。
+    fn handle_drill_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.end_drill();
+            }
+            KeyCode::Backspace => {
+                self.touch_typing();
+                let elapsed = self.current_elapsed();
+                handle_key(
+                    &mut self.session,
+                    &mut self.live_keyboard,
+                    self.scheme_dict.as_ref(),
+                    key,
+                    elapsed,
+                    Instant::now(),
+                );
+            }
+            KeyCode::Char(c) => {
+                self.touch_typing();
+                let elapsed = self.current_elapsed();
+                handle_text(
+                    &mut self.session,
+                    &mut self.live_keyboard,
+                    self.scheme_dict.as_ref(),
+                    &c.to_string(),
+                    elapsed,
+                    Instant::now(),
+                );
+            }
+            _ => {}
+        }
+        if self.session.is_complete() {
+            self.resolve_drill_attempt();
+        }
+    }
+
+    /// 一次词卡输入完成（长度打满）：记录本次尝试，正确则毕业，否则停留重打。
+    fn resolve_drill_attempt(&mut self) {
+        let expected = self
+            .drill
+            .as_ref()
+            .and_then(|d| d.current_word().map(|w| w.word.clone()));
+        let Some(expected) = expected else {
+            return;
+        };
+        let typed: String = self.session.input_chars().iter().collect();
+        let correct = typed == expected;
+        let elapsed = self.current_elapsed();
+        let stats = self.session.finish(elapsed);
+        if let Some(drill) = self.drill.as_mut() {
+            drill.total_strokes += stats.total_strokes;
+            drill.total_edits += stats.edits;
+            drill.typed_chars += stats.typed_chars as u32;
+            drill.wrong_chars += stats.wrong_chars as u32;
+            for (key, count) in stats.key_frequency {
+                *drill.key_counts.entry(key).or_insert(0) += count;
+            }
+        }
+        if correct {
+            if let Some(drill) = self.drill.as_mut() {
+                drill.graduated += 1;
+                drill.graduated_chars += expected.chars().count();
+                drill.queue.remove(0);
+            }
+            let done = self.drill.as_ref().is_some_and(|d| d.queue.is_empty());
+            if done {
+                self.end_drill();
+            } else {
+                self.load_drill_word();
+            }
+        } else {
+            // 打错：停留在当前词重新输入。
+            self.restart();
+        }
+    }
+
+    /// 结束专项练习：写入历史并进入小结（全部毕业或 Esc 提前结束）。
+    fn end_drill(&mut self) {
+        if self.drill.is_none() {
+            return;
+        }
+        self.persist_drill_session();
+        self.active_start = None;
+        self.paused = false;
+        self.live_keyboard.clear();
+        self.state = AppState::DrillSummary;
+    }
+
+    /// 把本次专项练习作为「专项练习」类型写入本地历史（不写错字明细、不上传）。
+    fn persist_drill_session(&self) {
+        let Some(drill) = self.drill.as_ref() else {
+            return;
+        };
+        let Some(worker) = &self.db_worker else {
+            return;
+        };
+        let elapsed = drill.started_at.elapsed();
+        if elapsed < Duration::from_millis(500) || drill.typed_chars == 0 {
+            return;
+        }
+        let typed = drill.typed_chars;
+        let correct = typed.saturating_sub(drill.wrong_chars);
+        let accuracy = correct as f64 / typed as f64;
+        let wpm = drill.graduated_chars as f64 / elapsed.as_secs_f64() * 60.0;
+        let kps = drill.total_strokes as f64 / elapsed.as_secs_f64();
+        let key_length = if typed == 0 {
+            0.0
+        } else {
+            drill.total_strokes as f64 / typed as f64
+        };
+        let record = SessionRecord::new_with_strokes(
+            elapsed.as_secs_f64(),
+            wpm.min(2000.0),
+            accuracy.clamp(0.0, 1.0),
+            correct,
+            drill.wrong_chars,
+            drill.total_edits,
+            typed,
+            format!("{} · 专项练习", drill.original_text.title),
+            drill
+                .words
+                .iter()
+                .map(|w| w.word.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            self.effective_upload_input_method(),
+            kps,
+            key_length,
+            drill.total_strokes,
+        )
+        .with_kind(SessionKind::Drill);
+        let _ = worker.send(DbTask::SaveSession {
+            session: record,
+            errors: Vec::new(),
+            keys: Vec::new(),
+        });
+    }
+
+    /// 小结中按 `r`：重置进度，重新练习全部待练词。
+    fn restart_drill(&mut self) {
+        let Some(drill) = self.drill.as_mut() else {
+            return;
+        };
+        let total = drill.words.len();
+        drill.queue = (0..total).collect();
+        drill.round = 1;
+        drill.graduated = 0;
+        drill.graduated_chars = 0;
+        drill.started_at = Instant::now();
+        drill.total_strokes = 0;
+        drill.total_edits = 0;
+        drill.typed_chars = 0;
+        drill.wrong_chars = 0;
+        drill.key_counts.clear();
+        self.load_drill_word();
+    }
+
+    /// 从小结返回原成绩视图，保留待练词缓存供再次进入。
+    fn restore_finished(&mut self) {
+        let Some(drill) = self.drill.take() else {
+            return;
+        };
+        self.drill_cache = Some(drill.words);
+        self.text = drill.original_text;
+        self.paused = false;
+        self.active_start = None;
+        self.state = AppState::Finished {
+            stats: drill.original_stats,
+            upload: drill.original_upload,
+            elapsed: drill.original_elapsed,
+        };
+    }
+
+    /// 专项练习小结数据：`(待练词数, 已毕业数, 轮数, 用时, 平均词速 WPM)`。
+    fn drill_summary(&self) -> Option<(usize, usize, usize, Duration, f64)> {
+        let drill = self.drill.as_ref()?;
+        let elapsed = drill.started_at.elapsed();
+        let speed = if elapsed.as_secs_f64() > 0.0 {
+            drill.graduated_chars as f64 / elapsed.as_secs_f64() * 60.0
+        } else {
+            0.0
+        };
+        Some((
+            drill.words.len(),
+            drill.graduated,
+            drill.round,
+            elapsed,
+            speed,
+        ))
+    }
+
     /// 进入载文浏览：扫描当前目录文本文件。
     fn open_browser(&mut self) {
         self.browse_files = list_text_files(&std::env::current_dir().unwrap_or_default());
@@ -2926,12 +3381,8 @@ impl App {
         let completed_units = self.session.completed_groups() * self.session.group_size();
         let completed = completed_units / group_size;
         let wb = self.text.session_word_boundaries();
-        let mut session = Session::new_gated_with_words_and_size(
-            &self.text.content,
-            true,
-            &wb,
-            group_size,
-        );
+        let mut session =
+            Session::new_gated_with_words_and_size(&self.text.content, true, &wb, group_size);
         if !set.is_words() {
             session.set_targets(self.settings.target_kps, self.settings.target_wpm);
             session.set_retry_shuffle(self.settings.retry_shuffle);
@@ -2958,8 +3409,11 @@ impl App {
 
     /// 把设置中的单字目标门槛同步到当前会话（仅内置单字赛文生效）。
     fn sync_targets_to_session(&mut self) {
-        if let TextSource::Builtin { set } = self.text.source && !set.is_words() {
-            self.session.set_targets(self.settings.target_kps, self.settings.target_wpm);
+        if let TextSource::Builtin { set } = self.text.source
+            && !set.is_words()
+        {
+            self.session
+                .set_targets(self.settings.target_kps, self.settings.target_wpm);
         }
     }
 
@@ -3006,7 +3460,9 @@ impl App {
         self.settings.retry_shuffle = !self.settings.retry_shuffle;
         let _ = self.settings_store.save(&self.settings);
         self.refresh_builtin_preview();
-        if let TextSource::Builtin { set } = self.text.source && !set.is_words() {
+        if let TextSource::Builtin { set } = self.text.source
+            && !set.is_words()
+        {
             self.session.set_retry_shuffle(self.settings.retry_shuffle);
         }
     }
@@ -3052,7 +3508,8 @@ impl App {
             self.settings.group_size as usize,
         );
         if !set.is_words() {
-            self.session.set_targets(self.settings.target_kps, self.settings.target_wpm);
+            self.session
+                .set_targets(self.settings.target_kps, self.settings.target_wpm);
             self.session.set_retry_shuffle(self.settings.retry_shuffle);
         }
         self.session.set_completed_groups(completed_groups);
@@ -3154,7 +3611,10 @@ impl App {
             return;
         };
         let file_path = state.file_path.clone();
-        let Ok(text) = state.book.chapter_text(index, &file_path, &LoadOptions::default()) else {
+        let Ok(text) = state
+            .book
+            .chapter_text(index, &file_path, &LoadOptions::default())
+        else {
             return;
         };
         state.selected_index = index;
@@ -3163,7 +3623,10 @@ impl App {
 
         // 如果启用断点续打，且存档指示该章节有偏移量
         if resume_offset && let Some(ref p) = state.last_progress {
-            if p.chapter_index == index && p.char_offset > 0 && p.char_offset < self.session.original_len() {
+            if p.chapter_index == index
+                && p.char_offset > 0
+                && p.char_offset < self.session.original_len()
+            {
                 self.session.set_resumed_chars(p.char_offset);
             }
         }
@@ -3349,9 +3812,7 @@ impl App {
                     copied_stats: Some(share),
                 }
             }
-            _ => UploadState::NotApplicable {
-                copied_stats: None,
-            },
+            _ => UploadState::NotApplicable { copied_stats: None },
         };
         self.state = AppState::Finished {
             stats: stats.clone(),
@@ -3359,7 +3820,6 @@ impl App {
             elapsed,
         };
     }
-
 
     /// 执行上传：调用 API 客户端一站式上传成绩（包含指标计算、payload 构建、网关通信、自动重登与分享文本生成）。
     fn perform_upload(&self, stats: &Stats, elapsed: Duration) -> UploadState {
@@ -3385,10 +3845,12 @@ impl App {
         {
             self.api.set_session(Some(AuthSession::from_token(token)));
         }
-        match self
-            .api
-            .upload_session(&self.text, stats, elapsed, self.effective_upload_input_method())
-        {
+        match self.api.upload_session(
+            &self.text,
+            stats,
+            elapsed,
+            self.effective_upload_input_method(),
+        ) {
             Ok(outcome) => {
                 // 分享文本只写入剪贴板：成绩视图顶部摘要已展示全部指标，不再重复渲染。
                 write_clipboard(&outcome.share_text);
@@ -3564,6 +4026,8 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> io::Resu
         app.poll_scheme_hot_reload();
         // 消费后台物理键盘击键（串击方案组字实时点亮）。
         app.poll_evdev_keys();
+        // 跟随桌面明暗模式（niri/Noctalia 切换后自动换主题）。
+        app.poll_system_theme();
         app.advance_countdown_if_due();
         terminal.draw(|frame| ui(frame, &app))?;
         let event_to_process = if let Some(pk) = pending_key_event.take() {
@@ -3620,6 +4084,14 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> io::Resu
                                 }
                                 TextSettingTarget::TargetKps => app.apply_target_kps_input(&value),
                                 TextSettingTarget::TargetWpm => app.apply_target_wpm_input(&value),
+                                TextSettingTarget::Profile => {
+                                    if value.trim().is_empty() {
+                                        app.switch_profile(None);
+                                    } else if SettingsStore::sanitize_profile_name(&value).is_some()
+                                    {
+                                        app.switch_profile(Some(value.trim()));
+                                    }
+                                }
                             }
                         }
                         TextSettingModalAction::None => {}
@@ -3665,6 +4137,15 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> io::Resu
                 }
                 match app.state {
                     AppState::Typing => {
+                        // 赛后专项练习：拦截全部输入，使用词卡会话与计时。
+                        if app.drill.is_some() {
+                            if is_toggle_code_hint_anytime(key) {
+                                app.toggle_code_hint();
+                                continue;
+                            }
+                            app.handle_drill_key(key);
+                            continue;
+                        }
                         if !app.session.is_empty() && !app.paused {
                             // 跟打进行中：Ctrl-H 快捷切换遍码提示（不与输入法和打字文本冲突）
                             if is_toggle_code_hint_anytime(key) {
@@ -3892,6 +4373,13 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> io::Resu
                             continue;
                         }
                     }
+                    AppState::DrillSummary => match key.code {
+                        KeyCode::Char('r') | KeyCode::Char('R') => app.restart_drill(),
+                        KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                            app.restore_finished()
+                        }
+                        _ => {}
+                    },
                     AppState::Browsing => {
                         if is_open_settings(key) {
                             app.enter_settings();
@@ -4122,6 +4610,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> io::Resu
                                         app.prev_theme();
                                     }
                                 }
+                                FOCUS_FOLLOW_SYSTEM => app.toggle_follow_system_theme(),
                                 FOCUS_RATIO => app.adjust_ratio(if forward { 5 } else { -5 }),
                                 FOCUS_BOLD => app.toggle_bold(),
                                 FOCUS_CODE_HINT => app.toggle_code_hint(),
@@ -4190,6 +4679,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> io::Resu
                                 FOCUS_RETRY_SHUFFLE => {
                                     app.toggle_retry_shuffle();
                                 }
+                                FOCUS_PROFILE => app.cycle_profile(forward),
                                 _ => {}
                             }
                         }
@@ -4207,7 +4697,8 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> io::Resu
                                 }
                             } else if app.settings_focus == FOCUS_INPUT_METHOD {
                                 let opts = build_input_method_options(&app.discovered);
-                                let idx = input_method_option_index(&opts, &app.settings.input_method);
+                                let idx =
+                                    input_method_option_index(&opts, &app.settings.input_method);
                                 if opts.get(idx) == Some(&InputMethodOption::Custom) {
                                     app.text_setting_modal = Some(TextSettingModal::new(
                                         TextSettingTarget::InputMethod,
@@ -4218,6 +4709,13 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> io::Resu
                                 app.open_target_kps_modal();
                             } else if app.settings_focus == FOCUS_TARGET_WPM {
                                 app.open_target_wpm_modal();
+                            } else if app.settings_focus == FOCUS_PROFILE {
+                                let current =
+                                    app.settings_store.profile().unwrap_or_default().to_string();
+                                app.text_setting_modal = Some(TextSettingModal::new(
+                                    TextSettingTarget::Profile,
+                                    &current,
+                                ));
                             }
                         }
                         KeyCode::Esc | KeyCode::Char('q') => app.state = AppState::Typing,
@@ -4702,7 +5200,6 @@ fn activate_sidebar_menu_item<B: ratatui::backend::Backend>(
     Ok(())
 }
 
-
 /// 完成跟打：进入成绩视图；在线赛文先渲染「上传中」再同步上传成绩。
 fn finish_and_maybe_upload<B: ratatui::backend::Backend>(
     app: &mut App,
@@ -5066,6 +5563,12 @@ fn handle_key(
 /// - Esc / q / Q: 返回主界面（重置会话为就绪状态；在线赛文重置回内置赛文）
 /// - Enter / r / R: 重新开始跟打当前赛文（仅限离线/内置赛文）
 fn handle_finished_key(app: &mut App, key: KeyEvent) -> bool {
+    if key.modifiers.is_empty()
+        && (key.code == KeyCode::Char('e') || key.code == KeyCode::Char('E'))
+    {
+        app.start_drill();
+        return true;
+    }
     if is_open_browser(key) {
         app.open_browser();
         return true;
@@ -5132,7 +5635,9 @@ fn handle_finished_key(app: &mut App, key: KeyEvent) -> bool {
             if app.text.is_online() {
                 app.text = load_builtin_text(BUILTIN_SETS[0]);
             }
-            if matches!(app.text.source, TextSource::ChapteredFile { .. }) && app.chapter_state.is_some() {
+            if matches!(app.text.source, TextSource::ChapteredFile { .. })
+                && app.chapter_state.is_some()
+            {
                 app.state = AppState::ChapterCatalog;
                 return true;
             }
@@ -5140,7 +5645,9 @@ fn handle_finished_key(app: &mut App, key: KeyEvent) -> bool {
             true
         }
         KeyCode::Char('c') | KeyCode::Char('C') => {
-            if matches!(app.text.source, TextSource::ChapteredFile { .. }) && app.chapter_state.is_some() {
+            if matches!(app.text.source, TextSource::ChapteredFile { .. })
+                && app.chapter_state.is_some()
+            {
                 app.state = AppState::ChapterCatalog;
                 return true;
             }
@@ -5281,7 +5788,6 @@ fn online_shortcut(key: KeyEvent) -> Option<CompetitionType> {
         _ => None,
     }
 }
-
 
 /// 把 API 错误转为友好文案。
 fn api_error_text(err: &ApiError) -> String {
@@ -5569,8 +6075,7 @@ fn render_online_rank_view(frame: &mut Frame, app: &App, rank_state: &OnlineRank
     let [tab_area, body_area] =
         Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(content_area);
     frame.render_widget(
-        Paragraph::new(Line::from(tab_spans))
-            .alignment(ratatui::layout::Alignment::Center),
+        Paragraph::new(Line::from(tab_spans)).alignment(ratatui::layout::Alignment::Center),
         tab_area,
     );
 
@@ -5579,14 +6084,22 @@ fn render_online_rank_view(frame: &mut Frame, app: &App, rank_state: &OnlineRank
         Some(b) => match &b.error {
             Some(err) => {
                 let line = Line::from(vec![
-                    Span::styled(format!("加载失败：{err}"), Style::default().fg(palette.error)),
+                    Span::styled(
+                        format!("加载失败：{err}"),
+                        Style::default().fg(palette.error),
+                    ),
                     Span::styled("（按 R 重试）", Style::default().fg(palette.warning)),
                 ]);
                 frame.render_widget(Paragraph::new(line).wrap(Wrap { trim: false }), body_area);
             }
             None => match &b.data {
                 Some(data) if data.rank_result.is_empty() => {
-                    render_rank_note(frame, body_area, "暂无数据（今日该比赛尚未产生成绩）", palette.muted);
+                    render_rank_note(
+                        frame,
+                        body_area,
+                        "暂无数据（今日该比赛尚未产生成绩）",
+                        palette.muted,
+                    );
                 }
                 Some(data) => {
                     // 名次条：登录态下展示「我第 N 名 / 共 M 人」；未登录降级为公开榜提示；牛杯展示小稽机器人汇总提示。
@@ -5601,10 +6114,15 @@ fn render_online_rank_view(frame: &mut Frame, app: &App, rank_state: &OnlineRank
                             format!("我第 {} 名 / 共 {} 人", r, data.total),
                             Style::default().fg(palette.accent).bold(),
                         )),
-                        None if rank_state.active_tab == RankTab::OxCup => Line::from(Span::styled(
-                            format!("牛杯打榜：各大打字群小稽机器人录入（共 {} 人）", data.total),
-                            Style::default().fg(palette.accent),
-                        )),
+                        None if rank_state.active_tab == RankTab::OxCup => {
+                            Line::from(Span::styled(
+                                format!(
+                                    "牛杯打榜：各大打字群小稽机器人录入（共 {} 人）",
+                                    data.total
+                                ),
+                                Style::default().fg(palette.accent),
+                            ))
+                        }
                         None if !is_logged_in_current_tab => Line::from(Span::styled(
                             "未登录：登录后可见个人名次（当前为公开榜）",
                             Style::default().fg(palette.warning),
@@ -5615,18 +6133,12 @@ fn render_online_rank_view(frame: &mut Frame, app: &App, rank_state: &OnlineRank
                         )),
                     };
                     let [bar_area, table_area] =
-                        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(body_area);
+                        Layout::vertical([Constraint::Length(1), Constraint::Min(0)])
+                            .areas(body_area);
                     frame.render_widget(Paragraph::new(rankbar), bar_area);
                     let visible = app.settings.rank_columns.visible_ids();
                     render_rank_table(
-                        frame,
-                        &palette,
-                        data,
-                        my_rank,
-                        b.scroll,
-                        table_area,
-                        &visible,
-                        b,
+                        frame, &palette, data, my_rank, b.scroll, table_area, &visible, b,
                     );
                 }
                 None => render_rank_note(frame, body_area, "加载中…", palette.muted),
@@ -5656,11 +6168,7 @@ fn render_rank_column_modal(frame: &mut Frame, app: &App, palette: &ThemePalette
     };
     // 高度随列数变化：内容行（标题 1 + 空行 1 + 各列 N + 空行 1 + 提示 1），
     // 外加 Block 上下边框各占 1 行，故再 +2。
-    let area = centered_rect(
-        frame.area(),
-        44,
-        (RankColumnId::ALL.len() as u16) + 6,
-    );
+    let area = centered_rect(frame.area(), 44, (RankColumnId::ALL.len() as u16) + 6);
     frame.render_widget(Clear, area);
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(" 自定义展示列 ").bold().fg(palette.fg));
@@ -5680,10 +6188,7 @@ fn render_rank_column_modal(frame: &mut Frame, app: &App, palette: &ThemePalette
         lines.push(Line::from(format!(" {mark} {checked} {}", id.title())).style(style));
     }
     lines.push(Line::from(""));
-    lines.push(hint_bar_line(
-        " ↑↓ 选择 | Space 切换 | Esc 完成 ",
-        palette,
-    ));
+    lines.push(hint_bar_line(" ↑↓ 选择 | Space 切换 | Esc 完成 ", palette));
     let block = themed_block(palette, true)
         .title(" 自定义列 ")
         .style(Style::default().bg(palette.bg).fg(palette.fg));
@@ -5841,6 +6346,10 @@ fn ui(frame: &mut Frame, app: &App) {
         render_result_view(frame, app, stats, upload, *elapsed);
         return;
     }
+    if let AppState::DrillSummary = &app.state {
+        render_drill_summary_view(frame, app);
+        return;
+    }
     if let AppState::Stats(stats_state) = &app.state {
         render_stats_view(frame, app, stats_state);
         return;
@@ -5931,12 +6440,12 @@ fn ui(frame: &mut Frame, app: &App) {
         ]);
         let mut ref_block = themed_block(&palette, false).title(ref_title);
         if let Some(notice) = &app.target_failure_notice {
-            ref_block = ref_block.title_bottom(Line::from(vec![
-                Span::styled(
-                    format!(" {notice} "),
-                    Style::default().fg(palette.error).add_modifier(Modifier::BOLD),
-                ),
-            ]));
+            ref_block = ref_block.title_bottom(Line::from(vec![Span::styled(
+                format!(" {notice} "),
+                Style::default()
+                    .fg(palette.error)
+                    .add_modifier(Modifier::BOLD),
+            )]));
         } else if app.session.is_target_gated() {
             let mut target_parts = Vec::new();
             if app.session.target_wpm() > 0.0 {
@@ -5955,7 +6464,9 @@ fn ui(frame: &mut Frame, app: &App) {
                 Span::styled(" 目标: ", Style::default().fg(palette.muted)),
                 Span::styled(
                     format!("{} ", target_parts.join(" 或 ")),
-                    Style::default().fg(palette.accent).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
                 ),
             ]));
         }
@@ -5999,7 +6510,8 @@ fn ui(frame: &mut Frame, app: &App) {
         }
 
         let is_builtin = matches!(app.text.source, TextSource::Builtin { .. });
-        let is_builtin_chars = matches!(app.text.source, TextSource::Builtin { set } if !set.is_words());
+        let is_builtin_chars =
+            matches!(app.text.source, TextSource::Builtin { set } if !set.is_words());
         let is_kongming_1hit = matches!(
             app.text.source,
             TextSource::Builtin {
@@ -6048,7 +6560,8 @@ fn ui(frame: &mut Frame, app: &App) {
             app.settings.bold,
             word_cell_widths.as_deref(),
         );
-        let (type_cursor_line, type_cursor_col) = if is_current_page_empty(&app.session, &app.text) {
+        let (type_cursor_line, type_cursor_col) = if is_current_page_empty(&app.session, &app.text)
+        {
             (0, 0)
         } else {
             let rendered_chars = rendered_type_lines
@@ -6079,20 +6592,33 @@ fn ui(frame: &mut Frame, app: &App) {
             None
         };
 
-        let (mut ref_text, ref_cursor_grid_line) = if let Some(dm_lines) = dot_matrix_single_chars_opt {
-            (dm_lines, None)
-        } else if use_code_hint_grid {
-            // 非内置长文双行词格：提示行与正文行已按词宽锁步预排版（无需 Paragraph 再折行）。
-            match code_hint_grid_text(
-                &app.session,
-                &app.text,
-                app.scheme_dict.as_ref(),
-                app.theme(),
-                app.settings.bold,
-                ref_inner_width as usize,
-            ) {
-                Some((grid, cursor_line)) => (grid, Some(cursor_line)),
-                None => (
+        let (mut ref_text, ref_cursor_grid_line) =
+            if let Some(dm_lines) = dot_matrix_single_chars_opt {
+                (dm_lines, None)
+            } else if use_code_hint_grid {
+                // 非内置长文双行词格：提示行与正文行已按词宽锁步预排版（无需 Paragraph 再折行）。
+                match code_hint_grid_text(
+                    &app.session,
+                    &app.text,
+                    app.scheme_dict.as_ref(),
+                    app.theme(),
+                    app.settings.bold,
+                    ref_inner_width as usize,
+                ) {
+                    Some((grid, cursor_line)) => (grid, Some(cursor_line)),
+                    None => (
+                        original_line(
+                            &app.session,
+                            &app.text,
+                            app.theme(),
+                            app.settings.bold,
+                            word_cell_widths.as_deref(),
+                        ),
+                        None,
+                    ),
+                }
+            } else {
+                (
                     original_line(
                         &app.session,
                         &app.text,
@@ -6101,20 +6627,8 @@ fn ui(frame: &mut Frame, app: &App) {
                         word_cell_widths.as_deref(),
                     ),
                     None,
-                ),
-            }
-        } else {
-            (
-                original_line(
-                    &app.session,
-                    &app.text,
-                    app.theme(),
-                    app.settings.bold,
-                    word_cell_widths.as_deref(),
-                ),
-                None,
-            )
-        };
+                )
+            };
         // 遍码提示（编码提示）：开启时，非单字大字点阵路径走正常提示路径，否则显示占位引导。
         if app.settings.code_hint && !is_builtin_chars {
             if dict_ok || is_kongming_1hit {
@@ -6237,7 +6751,10 @@ fn ui(frame: &mut Frame, app: &App) {
                     type_cursor_col
                 };
                 let cursor_inner_row = eff_line.saturating_sub(type_scroll_y);
-                (type_area.x + 1 + eff_col, type_area.y + 1 + cursor_inner_row)
+                (
+                    type_area.x + 1 + eff_col,
+                    type_area.y + 1 + cursor_inner_row,
+                )
             };
             if cursor_y < type_area.y + type_area.height.saturating_sub(1)
                 && cursor_x < type_area.x + type_area.width.saturating_sub(1)
@@ -6263,7 +6780,9 @@ fn ui(frame: &mut Frame, app: &App) {
     )]);
     // 状态栏底部右侧状态提示：词提切换提示优先（1.5s），其次方案热重载提示。
     let mut help_block = themed_block(&palette, false).title(hint_title);
-    let status_notice = app.code_hint_status().or_else(|| app.scheme_reload_status());
+    let status_notice = app
+        .code_hint_status()
+        .or_else(|| app.scheme_reload_status());
     if let Some((msg, style)) = status_notice {
         help_block = help_block.title_bottom(Line::from(Span::styled(msg, style)).right_aligned());
     }
@@ -6347,7 +6866,6 @@ fn render_login_modal(frame: &mut Frame, form: &LoginForm, palette: &ThemePalett
     }
     let block = themed_block(palette, true)
         .title(platform_title)
-
         .style(Style::default().bg(palette.bg).fg(palette.fg));
     frame.render_widget(
         Paragraph::new(lines)
@@ -6407,6 +6925,13 @@ fn render_text_setting_modal(
             ))
             .fg(palette.muted),
         ),
+        TextSettingTarget::Profile => {
+            let remaining = PROFILE_NAME_MAX_CHARS.saturating_sub(modal.input.chars().count());
+            (
+                " 配置档 ",
+                Line::from(format!(" 留空切回默认档；还可输入 {remaining} 字")).fg(palette.muted),
+            )
+        }
     };
     let area = centered_rect(frame.area(), 56, 8);
     frame.render_widget(Clear, area);
@@ -6931,7 +7456,6 @@ fn render_sidebar(
         lines.push(Line::from(format!(" {err}")).fg(palette.error));
     }
 
-
     let is_active = browsing || browsing_builtin || app.paused || app.session.is_empty();
     let mut title_spans = vec![Span::styled(
         " 功能栏 ",
@@ -7029,10 +7553,16 @@ fn render_chapter_catalog(frame: &mut Frame, app: &App, state: &ChapterCatalogSt
         area,
     );
 
-    let title_text = format!(" 《{}》章节目录 (共 {} 章) ", state.book.book_title, state.book.len());
+    let title_text = format!(
+        " 《{}》章节目录 (共 {} 章) ",
+        state.book.book_title,
+        state.book.len()
+    );
     let outer = themed_block(&palette, true).title(Line::from(vec![Span::styled(
         title_text,
-        Style::default().fg(palette.accent).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
     )]));
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
@@ -7048,10 +7578,17 @@ fn render_chapter_catalog(frame: &mut Frame, app: &App, state: &ChapterCatalogSt
     // 1. Header: 作者、状态、搜索栏
     let mut header_spans = vec![];
     if let Some(ref author) = state.book.author {
-        header_spans.push(Span::styled(format!("作者：{}  ", author), Style::default().fg(palette.fg)));
+        header_spans.push(Span::styled(
+            format!("作者：{}  ", author),
+            Style::default().fg(palette.fg),
+        ));
     }
     if let Some(ref p) = state.last_progress {
-        let last_title = state.book.chapter(p.chapter_index).map(|c| c.title.as_str()).unwrap_or("未知");
+        let last_title = state
+            .book
+            .chapter(p.chapter_index)
+            .map(|c| c.title.as_str())
+            .unwrap_or("未知");
         let pct = if p.total_chars > 0 {
             (p.char_offset as f64 / p.total_chars as f64 * 100.0).min(100.0) as u32
         } else {
@@ -7062,21 +7599,33 @@ fn render_chapter_catalog(frame: &mut Frame, app: &App, state: &ChapterCatalogSt
             Style::default().fg(palette.accent).bold(),
         ));
     }
-    header_spans.push(Span::styled("│ 搜索：", Style::default().fg(palette.selection)));
+    header_spans.push(Span::styled(
+        "│ 搜索：",
+        Style::default().fg(palette.selection),
+    ));
     if state.is_searching {
         header_spans.push(Span::styled(
             format!("{}_", state.search_query),
             Style::default().fg(palette.accent).bold(),
         ));
-        header_spans.push(Span::styled(" (输入中，Enter 确认，Esc 取消)", Style::default().fg(palette.fg)));
+        header_spans.push(Span::styled(
+            " (输入中，Enter 确认，Esc 取消)",
+            Style::default().fg(palette.fg),
+        ));
     } else if !state.search_query.is_empty() {
         header_spans.push(Span::styled(
             format!("\"{}\" ", state.search_query),
             Style::default().fg(palette.accent).bold(),
         ));
-        header_spans.push(Span::styled("(按 / 搜索，Esc 清空)", Style::default().fg(palette.fg)));
+        header_spans.push(Span::styled(
+            "(按 / 搜索，Esc 清空)",
+            Style::default().fg(palette.fg),
+        ));
     } else {
-        header_spans.push(Span::styled("按 / 搜索过滤", Style::default().fg(palette.fg)));
+        header_spans.push(Span::styled(
+            "按 / 搜索过滤",
+            Style::default().fg(palette.fg),
+        ));
     }
 
     let header_widget = Paragraph::new(Line::from(header_spans));
@@ -7117,7 +7666,9 @@ fn render_chapter_catalog(frame: &mut Frame, app: &App, state: &ChapterCatalogSt
         let title_display = format!("{:<32}", ch.title);
         let count_display = format!("{:>7}字", ch.char_count);
 
-        let progress_tag = if let Some(ref p) = state.last_progress && p.chapter_index == ch_idx {
+        let progress_tag = if let Some(ref p) = state.last_progress
+            && p.chapter_index == ch_idx
+        {
             let pct = if p.total_chars > 0 {
                 (p.char_offset as f64 / p.total_chars as f64 * 100.0).min(100.0) as u32
             } else {
@@ -7140,7 +7691,10 @@ fn render_chapter_catalog(frame: &mut Frame, app: &App, state: &ChapterCatalogSt
             Style::default().fg(palette.fg)
         };
 
-        let line_text = format!("{}{}{}{}{}", prefix, num_str, title_display, count_display, progress_tag);
+        let line_text = format!(
+            "{}{}{}{}{}",
+            prefix, num_str, title_display, count_display, progress_tag
+        );
         list_lines.push(Line::from(Span::styled(line_text, style)));
     }
 
@@ -7155,7 +7709,8 @@ fn render_chapter_catalog(frame: &mut Frame, app: &App, state: &ChapterCatalogSt
     frame.render_widget(list_widget, list_area);
 
     // 3. 底部快捷键提示栏
-    let hint_str = " ↑/↓/k/j: 移动 | PgUp/PgDn: 翻页 | /: 搜索 | Enter: 载文跟打 | r: 章首重打 | q/Esc: 退出 ";
+    let hint_str =
+        " ↑/↓/k/j: 移动 | PgUp/PgDn: 翻页 | /: 搜索 | Enter: 载文跟打 | r: 章首重打 | q/Esc: 退出 ";
     let hint_line = hint_bar_line(hint_str, &palette);
     frame.render_widget(Paragraph::new(hint_line), hint_area);
 }
@@ -7226,17 +7781,16 @@ fn render_builtin_preview(frame: &mut Frame, app: &App, area: ratatui::layout::R
     };
     let (hint_str, single_labels) = if is_words {
         (
-            format!(" Enter 载入 | s {shuffle_label} | g 分组({group_size}{unit_label}) | Esc 取消 "),
+            format!(
+                " Enter 载入 | s {shuffle_label} | g 分组({group_size}{unit_label}) | Esc 取消 "
+            ),
             None,
         )
     } else {
         let kps_label = if app.settings.target_kps <= 0.0 {
             "关".to_string()
         } else {
-            format!(
-                "{}击",
-                Settings::format_target_kps(app.settings.target_kps)
-            )
+            format!("{}击", Settings::format_target_kps(app.settings.target_kps))
         };
         let wpm_label = if app.settings.target_wpm <= 0.0 {
             "关".to_string()
@@ -7252,7 +7806,9 @@ fn render_builtin_preview(frame: &mut Frame, app: &App, area: ratatui::layout::R
             "关"
         };
         (
-            format!(" Enter 载入 | s {shuffle_label} | r 乱序重打({retry_label}) | g 分组({group_size}字) | t 击键({kps_label}) | w 速度({wpm_label}) | Shift+T/W 输入数值 | Esc 取消 "),
+            format!(
+                " Enter 载入 | s {shuffle_label} | r 乱序重打({retry_label}) | g 分组({group_size}字) | t 击键({kps_label}) | w 速度({wpm_label}) | Shift+T/W 输入数值 | Esc 取消 "
+            ),
             Some((kps_label, wpm_label, retry_label)),
         )
     };
@@ -8779,9 +9335,21 @@ fn render_settings(frame: &mut Frame, app: &App) {
     let mut lines = vec![Line::from(" 设置 ").bold(), Line::from("")];
 
     lines.push(settings_row(
+        "配置档",
+        &format!("{}  (Enter 切换/新建)", app.profile_label()),
+        focus == FOCUS_PROFILE,
+        &palette,
+    ));
+    lines.push(settings_row(
         "主题",
-        app.settings.theme.name(),
+        app.effective_theme().name(),
         focus == FOCUS_THEME,
+        &palette,
+    ));
+    lines.push(settings_row(
+        "跟随系统深色模式",
+        on_off(app.settings.follow_system_theme),
+        focus == FOCUS_FOLLOW_SYSTEM,
         &palette,
     ));
     lines.push(settings_row(
@@ -8878,7 +9446,7 @@ fn render_settings(frame: &mut Frame, app: &App) {
         &palette,
     ));
 
-    let area = centered_rect(frame.area(), 60, 24);
+    let area = centered_rect(frame.area(), 60, 26);
     frame.render_widget(Clear, area);
     let settings_title = Line::from(vec![Span::styled(
         " 设置 ",
@@ -9272,6 +9840,95 @@ fn render_live_keyboard(
     }
 }
 
+/// 全屏专项练习小结：词数、毕业数、轮数、用时与平均词速，外加重练/返回提示。
+fn render_drill_summary_view(frame: &mut Frame, app: &App) {
+    let palette = app.palette();
+    let area = frame.area();
+    frame.render_widget(
+        Block::default().style(Style::default().bg(palette.bg).fg(palette.fg)),
+        area,
+    );
+    let Some((total, graduated, rounds, elapsed, speed)) = app.drill_summary() else {
+        return;
+    };
+    let all_done = graduated == total;
+    let title = Line::from(vec![
+        Span::styled(
+            " 专项练习小结 ",
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            if all_done {
+                "— 全部毕业 🎉 "
+            } else {
+                "— 提前结束 "
+            },
+            Style::default().fg(if all_done {
+                palette.success
+            } else {
+                palette.warning
+            }),
+        ),
+    ]);
+    let lines = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  待练词: ", Style::default().fg(palette.muted)),
+            Span::styled(
+                format!("{total}"),
+                Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("      "),
+            Span::styled("已毕业: ", Style::default().fg(palette.muted)),
+            Span::styled(
+                format!("{graduated}/{total}"),
+                Style::default()
+                    .fg(palette.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  轮数: ", Style::default().fg(palette.muted)),
+            Span::styled(
+                format!("{rounds}"),
+                Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("      "),
+            Span::styled("用时: ", Style::default().fg(palette.muted)),
+            Span::styled(
+                format_time(elapsed),
+                Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("      "),
+            Span::styled("平均词速: ", Style::default().fg(palette.muted)),
+            Span::styled(
+                format!("{speed:.1}"),
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" 字/分", Style::default().fg(palette.muted)),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  本轮表现已记入历史，但不计入速度趋势/准确率/全局汇总，也不上传。",
+            Style::default().fg(palette.muted),
+        )),
+    ];
+    let block = themed_block(&palette, true)
+        .title(title)
+        .title_bottom(hint_bar_line(
+            " r 重练全部 | Enter/Esc 返回成绩 | Ctrl-Q 退出",
+            &palette,
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
 /// 全屏成绩视图：WPM/错字/用时摘要卡片 + WPM 速度折线图与打错标记 + 错字时间线明细 + 导航快捷键。
 fn render_result_view(
     frame: &mut Frame,
@@ -9363,7 +10020,17 @@ fn render_result_view(
         summary_lines.push(Line::from(format!(" 回改明细: {details}")));
     }
     // 上传状态（在线赛文）/ 统计复制状态（自由发文与离线赛文）
-    summary_lines.extend(upload_lines(upload, theme, app.effective_upload_input_method()));
+    summary_lines.extend(upload_lines(
+        upload,
+        theme,
+        app.effective_upload_input_method(),
+    ));
+    if let Some(notice) = &app.drill_notice {
+        summary_lines.push(Line::from(Span::styled(
+            format!(" {notice} "),
+            Style::default().fg(palette.warning),
+        )));
+    }
 
     // 计算顶部高度：内容行按终端内宽折算换行（超宽行占多行）后的总行数 + 边框 2 行
     let inner_width = (total_area.width.saturating_sub(2)).max(1) as usize;
@@ -9384,14 +10051,14 @@ fn render_result_view(
             need_relogin: true, ..
         } = upload
         {
-            " Esc/q 返回 | s 统计 | u 登录并上传 | f 载文 | b 内置 | i 自由发文 | p 剪贴板 | o 设置 | Ctrl-Q 退出"
+            " Esc/q 返回 | e 专项练习 | s 统计 | u 登录并上传 | f 载文 | b 内置 | i 自由发文 | p 剪贴板 | o 设置 | Ctrl-Q 退出"
         } else {
-            " Esc/q 返回 | s 统计 | f 载文 | b 内置 | i 自由发文 | p 剪贴板 | o 设置 | Ctrl-Q 退出"
+            " Esc/q 返回 | e 专项练习 | s 统计 | f 载文 | b 内置 | i 自由发文 | p 剪贴板 | o 设置 | Ctrl-Q 退出"
         }
     } else if matches!(app.text.source, TextSource::ChapteredFile { .. }) {
-        " n/Enter 下一章 | r 重打本章 | c 章节目录 | Esc/q 目录 | s 统计 | o 设置 | Ctrl-Q 退出"
+        " e 专项练习 | n/Enter 下一章 | r 重打本章 | c 章节目录 | Esc/q 目录 | s 统计 | o 设置 | Ctrl-Q 退出"
     } else {
-        " Esc/q 返回 | Enter/r 重打 | s 统计 | f 载文 | b 内置 | i 自由发文 | p 剪贴板 | o 设置 | Ctrl-Q 退出"
+        " Esc/q 返回 | e 专项练习 | Enter/r 重打 | s 统计 | f 载文 | b 内置 | i 自由发文 | p 剪贴板 | o 设置 | Ctrl-Q 退出"
     };
     let hint_line = hint_bar_line(hint_str, &palette);
 
@@ -10019,14 +10686,14 @@ fn render_dot_matrix_single_chars(
     let char_gap = 2;
     let single_row_w = n * char_w + (n.saturating_sub(1)) * char_gap;
     let lines_per_row = if code_hint { 5 } else { 4 };
-    let can_single_row = (ref_inner_width as usize) >= single_row_w
-        && (ref_inner_height as usize) >= lines_per_row;
+    let can_single_row =
+        (ref_inner_width as usize) >= single_row_w && (ref_inner_height as usize) >= lines_per_row;
 
     let row1_len = n.div_ceil(2);
     let two_rows_w = row1_len * char_w + (row1_len.saturating_sub(1)) * char_gap;
     let two_rows_h = lines_per_row * 2 + 1;
-    let can_two_rows = (ref_inner_width as usize) >= two_rows_w
-        && (ref_inner_height as usize) >= two_rows_h;
+    let can_two_rows =
+        (ref_inner_width as usize) >= two_rows_w && (ref_inner_height as usize) >= two_rows_h;
 
     // 若宽度或高度不足以排版盲文微点阵大字，安全回退到普通单字大间距居中显示
     if !can_single_row && !can_two_rows {
@@ -10095,18 +10762,18 @@ fn render_dot_matrix_single_chars(
                     glyph_spans.push(Span::raw("  "));
                 }
                 let char_style = match unit.status {
-                    Some(CharStatus::Correct) => {
-                        Style::default().fg(color(theme.correct)).add_modifier(bold_modifier(bold))
-                    }
-                    Some(CharStatus::Wrong) => {
-                        Style::default().fg(color(theme.wrong)).add_modifier(bold_modifier(bold))
-                    }
-                    None if unit.is_active => {
-                        Style::default().fg(color(theme.accent)).add_modifier(Modifier::BOLD)
-                    }
-                    None => {
-                        Style::default().fg(color(theme.text)).add_modifier(bold_modifier(bold))
-                    }
+                    Some(CharStatus::Correct) => Style::default()
+                        .fg(color(theme.correct))
+                        .add_modifier(bold_modifier(bold)),
+                    Some(CharStatus::Wrong) => Style::default()
+                        .fg(color(theme.wrong))
+                        .add_modifier(bold_modifier(bold)),
+                    None if unit.is_active => Style::default()
+                        .fg(color(theme.accent))
+                        .add_modifier(Modifier::BOLD),
+                    None => Style::default()
+                        .fg(color(theme.text))
+                        .add_modifier(bold_modifier(bold)),
                 };
                 let line_str: String = unit.braille[line_idx].iter().collect();
                 glyph_spans.push(Span::styled(line_str, char_style));
@@ -10137,11 +10804,16 @@ fn render_single_chars_spaced_fallback(
     let mut cell_widths = Vec::with_capacity(units.len());
     for u in units {
         let char_w = u.c.width().unwrap_or(1);
-        let hint_w = u.hint.as_ref().map(|(h, _)| UnicodeWidthStr::width(h.as_str())).unwrap_or(0);
+        let hint_w = u
+            .hint
+            .as_ref()
+            .map(|(h, _)| UnicodeWidthStr::width(h.as_str()))
+            .unwrap_or(0);
         cell_widths.push(char_w.max(hint_w).max(2));
     }
     let cell_gap = 3;
-    let total_w: usize = cell_widths.iter().sum::<usize>() + (units.len().saturating_sub(1)) * cell_gap;
+    let total_w: usize =
+        cell_widths.iter().sum::<usize>() + (units.len().saturating_sub(1)) * cell_gap;
     let left_pad = (ref_inner_width as usize).saturating_sub(total_w) / 2;
     let pad_str = " ".repeat(left_pad);
 
@@ -10163,7 +10835,10 @@ fn render_single_chars_spaced_fallback(
                 if pl > 0 {
                     hint_spans.push(Span::raw(" ".repeat(pl)));
                 }
-                hint_spans.push(Span::styled(hint_str.clone(), code_hint_hand_style(*hand, theme)));
+                hint_spans.push(Span::styled(
+                    hint_str.clone(),
+                    code_hint_hand_style(*hand, theme),
+                ));
                 if pr > 0 {
                     hint_spans.push(Span::raw(" ".repeat(pr)));
                 }
@@ -10190,18 +10865,18 @@ fn render_single_chars_spaced_fallback(
             char_spans.push(Span::raw(" ".repeat(pl)));
         }
         let char_style = match u.status {
-            Some(CharStatus::Correct) => {
-                Style::default().fg(color(theme.correct)).add_modifier(bold_modifier(bold))
-            }
-            Some(CharStatus::Wrong) => {
-                Style::default().fg(color(theme.wrong)).add_modifier(bold_modifier(bold))
-            }
-            None if u.is_active => {
-                Style::default().fg(color(theme.accent)).add_modifier(Modifier::BOLD)
-            }
-            None => {
-                Style::default().fg(color(theme.text)).add_modifier(bold_modifier(bold))
-            }
+            Some(CharStatus::Correct) => Style::default()
+                .fg(color(theme.correct))
+                .add_modifier(bold_modifier(bold)),
+            Some(CharStatus::Wrong) => Style::default()
+                .fg(color(theme.wrong))
+                .add_modifier(bold_modifier(bold)),
+            None if u.is_active => Style::default()
+                .fg(color(theme.accent))
+                .add_modifier(Modifier::BOLD),
+            None => Style::default()
+                .fg(color(theme.text))
+                .add_modifier(bold_modifier(bold)),
         };
         char_spans.push(Span::styled(u.c.to_string(), char_style));
         if pr > 0 {
@@ -10280,12 +10955,12 @@ fn render_dot_matrix_typing_single_chars(
             let glyph = glyph_for_char_or_fallback(typed_char);
             let braille = render_glyph_braille(glyph);
             let style = match status {
-                CharStatus::Correct => {
-                    Style::default().fg(color(theme.correct)).add_modifier(bold_modifier(bold))
-                }
-                CharStatus::Wrong => {
-                    Style::default().fg(color(theme.wrong)).add_modifier(bold_modifier(bold))
-                }
+                CharStatus::Correct => Style::default()
+                    .fg(color(theme.correct))
+                    .add_modifier(bold_modifier(bold)),
+                CharStatus::Wrong => Style::default()
+                    .fg(color(theme.wrong))
+                    .add_modifier(bold_modifier(bold)),
             };
             slots.push(Some(TypingDotMatrixSlot { braille, style }));
         } else {
@@ -10374,7 +11049,6 @@ fn render_dot_matrix_typing_single_chars(
 
     Some((TextLines::from(content_lines), (cursor_col, cursor_line)))
 }
-
 
 /// 对照区：将当前页指定数量词的原文按跟打状态着色，词间插入空格 span（不可打）。
 ///
@@ -11177,9 +11851,16 @@ fn original_line(
                     Some(CharStatus::Wrong) => Style::default().fg(color(theme.wrong)),
                     None => Style::default(),
                 };
-                spans.push(Span::styled(c.to_string(), style.add_modifier(bold_modifier(bold))));
+                spans.push(Span::styled(
+                    c.to_string(),
+                    style.add_modifier(bold_modifier(bold)),
+                ));
                 let cell_w = c.width().unwrap_or(1);
-                if let Some(extra) = widths.get(idx).and_then(|&cw| cw.checked_sub(cell_w)).filter(|&n| n > 0) {
+                if let Some(extra) = widths
+                    .get(idx)
+                    .and_then(|&cw| cw.checked_sub(cell_w))
+                    .filter(|&n| n > 0)
+                {
                     spans.push(Span::raw(" ".repeat(extra)));
                 }
             }
@@ -11308,9 +11989,16 @@ fn type_line(
                     CharStatus::Correct => Style::default().fg(color(theme.correct)),
                     CharStatus::Wrong => Style::default().fg(color(theme.wrong)),
                 };
-                spans.push(Span::styled(c.to_string(), style.add_modifier(bold_modifier(bold))));
+                spans.push(Span::styled(
+                    c.to_string(),
+                    style.add_modifier(bold_modifier(bold)),
+                ));
                 let cell_w = c.width().unwrap_or(1);
-                if let Some(extra) = widths.get(idx).and_then(|&cw| cw.checked_sub(cell_w)).filter(|&n| n > 0) {
+                if let Some(extra) = widths
+                    .get(idx)
+                    .and_then(|&cw| cw.checked_sub(cell_w))
+                    .filter(|&n| n > 0)
+                {
                     spans.push(Span::raw(" ".repeat(extra)));
                 }
             }
@@ -11423,6 +12111,86 @@ mod tests {
             temp_settings_store(),
             None,
         )
+    }
+
+    /// 构造一个已完成的 App：`session` 打完 `typed` 后进入成绩视图。
+    fn finished_app_with(content: &str, typed: &str) -> App {
+        let text = Text {
+            title: "测试赛文".to_string(),
+            content: content.to_string(),
+            source: TextSource::File,
+            word_boundaries: None,
+            shuffled: false,
+        };
+        let mut app = test_app(text);
+        app.session.type_text(typed);
+        let elapsed = Duration::from_secs(10);
+        let stats = app.session.finish(elapsed);
+        app.state = AppState::Finished {
+            stats,
+            upload: UploadState::NotApplicable { copied_stats: None },
+            elapsed,
+        };
+        app
+    }
+
+    fn press_char(app: &mut App, c: char) {
+        app.handle_drill_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn drill_graduates_on_correct_word_and_returns_to_finished() {
+        let mut app = finished_app_with("你好世界", "你好四界");
+        app.start_drill();
+        assert!(app.drill.is_some(), "有错词时应进入专项练习");
+        assert_eq!(app.text.content, "世界", "词卡应为提取出的错词");
+        assert!(matches!(app.state, AppState::Typing));
+
+        press_char(&mut app, '世');
+        press_char(&mut app, '界');
+        assert!(matches!(app.state, AppState::DrillSummary));
+        let (total, graduated, rounds, _, _) = app.drill_summary().unwrap();
+        assert_eq!((total, graduated, rounds), (1, 1, 1));
+
+        app.restore_finished();
+        assert!(matches!(app.state, AppState::Finished { .. }));
+        assert_eq!(app.text.content, "你好世界", "应恢复原赛文");
+        assert!(app.drill.is_none());
+        assert!(app.drill_cache.is_some(), "应缓存待练词供再次进入");
+    }
+
+    #[test]
+    fn drill_wrong_attempt_stays_on_same_word_and_resets_input() {
+        let mut app = finished_app_with("你好", "你X");
+        app.start_drill();
+        // 打错但长度打满：应停留当前词并清空输入
+        press_char(&mut app, '你');
+        press_char(&mut app, 'X');
+        assert!(matches!(app.state, AppState::Typing));
+        assert_eq!(app.session.len(), 0, "打错后应清空输入重新打");
+        assert_eq!(app.drill.as_ref().unwrap().graduated, 0);
+        assert_eq!(app.drill.as_ref().unwrap().queue.len(), 1);
+
+        // 重新打对后毕业
+        press_char(&mut app, '你');
+        press_char(&mut app, '好');
+        assert!(matches!(app.state, AppState::DrillSummary));
+        assert_eq!(app.drill.as_ref().unwrap().graduated, 1);
+    }
+
+    #[test]
+    fn drill_escape_ends_early_and_restart_resets_progress() {
+        let mut app = finished_app_with("你好", "你X");
+        app.start_drill();
+        press_char(&mut app, '你');
+        app.handle_drill_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.state, AppState::DrillSummary));
+        assert_eq!(app.drill.as_ref().unwrap().graduated, 0);
+
+        app.restart_drill();
+        assert!(matches!(app.state, AppState::Typing));
+        assert_eq!(app.drill.as_ref().unwrap().graduated, 0);
+        assert_eq!(app.drill.as_ref().unwrap().queue.len(), 1);
     }
 
     /// 起本地 mock HTTP 服务器：按请求路径返回固定响应（按 `responses` 长度 accept 次数）。
@@ -11664,16 +12432,40 @@ mod tests {
     #[test]
     fn toggle_code_hint_shortcuts_normal_and_ctrl_h() {
         // c / C 无修饰符触发普通切换
-        assert!(is_toggle_code_hint_normal(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)));
-        assert!(is_toggle_code_hint_normal(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::NONE)));
-        assert!(!is_toggle_code_hint_normal(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
-        assert!(!is_toggle_code_hint_normal(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)));
+        assert!(is_toggle_code_hint_normal(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::NONE
+        )));
+        assert!(is_toggle_code_hint_normal(KeyEvent::new(
+            KeyCode::Char('C'),
+            KeyModifiers::NONE
+        )));
+        assert!(!is_toggle_code_hint_normal(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_toggle_code_hint_normal(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE
+        )));
 
         // Ctrl-H / Ctrl-h 触发随时切换
-        assert!(is_toggle_code_hint_anytime(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL)));
-        assert!(is_toggle_code_hint_anytime(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::CONTROL)));
-        assert!(!is_toggle_code_hint_anytime(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE)));
-        assert!(!is_toggle_code_hint_anytime(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(is_toggle_code_hint_anytime(KeyEvent::new(
+            KeyCode::Char('h'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(is_toggle_code_hint_anytime(KeyEvent::new(
+            KeyCode::Char('H'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_toggle_code_hint_anytime(KeyEvent::new(
+            KeyCode::Char('h'),
+            KeyModifiers::NONE
+        )));
+        assert!(!is_toggle_code_hint_anytime(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        )));
     }
 
     #[test]
@@ -11836,7 +12628,10 @@ mod tests {
         // 模拟续打：已完成 31 组（310 字）
         app.start_builtin_set(set, 31);
         assert_eq!(app.session.completed_groups(), 31);
-        assert!(app.session.is_empty(), "续打就绪态 session.is_empty 应为 true");
+        assert!(
+            app.session.is_empty(),
+            "续打就绪态 session.is_empty 应为 true"
+        );
 
         // 模拟打字：在第 32 组录入第 310..320 个字符
         let chars_to_type: String = app.text.content.chars().skip(310).take(10).collect();
@@ -11873,7 +12668,10 @@ mod tests {
             _ => panic!("Expected AppState::Finished"),
         };
         assert_eq!(stats.typed_chars, 10, "结算字数应为当前会话录入的 10 字");
-        assert_eq!(stats.correct_chars, 10, "结算全对字数应为当前会话录入的 10 字");
+        assert_eq!(
+            stats.correct_chars, 10,
+            "结算全对字数应为当前会话录入的 10 字"
+        );
         assert!(
             (stats.wpm - 20.0).abs() < 1.0,
             "结算速度应约为 20 WPM，实际为 {:.1}",
@@ -12049,7 +12847,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let clean = content.replace(' ', "");
-        assert!(!clean.contains("乱序重打"), "词组预览弹窗不应展示「乱序重打」提示");
+        assert!(
+            !clean.contains("乱序重打"),
+            "词组预览弹窗不应展示「乱序重打」提示"
+        );
     }
 
     #[test]
@@ -12184,11 +12985,13 @@ mod tests {
         let consumed = app.toggle_sidebar_via_tab(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert!(consumed, "Tab 在打字态应被侧栏切换逻辑消费");
         assert_eq!(
-            app.sidebar_visible,
-            !before,
+            app.sidebar_visible, !before,
             "Tab 在打字态应翻转 sidebar_visible"
         );
-        assert!(!app.paused, "Tab 在打字态绝不应触发暂停（暂停改由 Esc 负责）");
+        assert!(
+            !app.paused,
+            "Tab 在打字态绝不应触发暂停（暂停改由 Esc 负责）"
+        );
 
         // 反向：非 Tab 键不应被消费，也不应改动侧栏/暂停
         let before2 = app.sidebar_visible;
@@ -12388,13 +13191,13 @@ mod tests {
 
     #[test]
     fn move_focus_wraps_around() {
-        // SETTINGS_FOCUS_COUNT = 12（主题/占比/粗体/实时键盘/反查方案/上传名称/分组大小/遍码提示/方案热监控/单字目标击键/单字目标速度/未达标乱序重打）
-        assert_eq!(move_focus(0, -1), 11); // 第 0 项向前 → 末项（11）
-        assert_eq!(move_focus(11, 1), 0); // 末项向后 → 第 0 项
-        assert_eq!(move_focus(10, 1), 11); // 倒数第二项向后 → 末项
-        assert_eq!(move_focus(0, 1), 1);
-        assert_eq!(move_focus(5, 1), 6);
-        assert_eq!(move_focus(2, -1), 1);
+        // SETTINGS_FOCUS_COUNT = 14（主题/跟随系统/占比/粗体/实时键盘/反查方案/上传名称/分组大小/遍码提示/方案热监控/单字目标击键/单字目标速度/未达标乱序重打/配置档）
+        assert_eq!(move_focus(FOCUS_THEME, -1), FOCUS_PROFILE); // 第 0 项向前 → 末项
+        assert_eq!(move_focus(FOCUS_PROFILE, 1), FOCUS_THEME); // 末项向后 → 第 0 项
+        assert_eq!(move_focus(FOCUS_RETRY_SHUFFLE, 1), FOCUS_PROFILE); // 倒数第二项向后 → 末项
+        assert_eq!(move_focus(FOCUS_THEME, 1), FOCUS_FOLLOW_SYSTEM);
+        assert_eq!(move_focus(FOCUS_SCHEME, 1), FOCUS_INPUT_METHOD);
+        assert_eq!(move_focus(FOCUS_RATIO, -1), FOCUS_FOLLOW_SYSTEM);
     }
 
     #[test]
@@ -12492,10 +13295,7 @@ mod tests {
             cycle_input_method_prev(&opts, INPUT_METHOD_CUSTOM),
             "麓鸣纯形·六脉"
         );
-        assert_eq!(
-            cycle_input_method_prev(&opts, "麓鸣纯形·六脉"),
-            "五笔86"
-        );
+        assert_eq!(cycle_input_method_prev(&opts, "麓鸣纯形·六脉"), "五笔86");
         assert_eq!(cycle_input_method_prev(&opts, "五笔86"), "");
 
         // 未知/自定义值 → 索引归为「自定义」，next 回绕到无
@@ -12874,6 +13674,25 @@ mod tests {
         // 从 CatppuccinMocha 往上退，绕到最后一个预设（亮色组的末尾）。
         app.prev_theme();
         assert_eq!(app.settings.theme, ThemePreset::SolarizedLight);
+    }
+
+    #[test]
+    fn effective_theme_follows_system_scheme() {
+        let mut app = test_app(file_text("测试"));
+        app.settings.follow_system_theme = true;
+        app.settings.theme = ThemePreset::Nord; // 暗色预设
+
+        // 系统为深色：保留用户选择的暗色主题。
+        app.system_scheme = Some(system_theme::ColorScheme::Dark);
+        assert_eq!(app.effective_theme(), ThemePreset::Nord);
+
+        // 系统为浅色：自动切到亮色预设。
+        app.system_scheme = Some(system_theme::ColorScheme::Light);
+        assert_eq!(app.effective_theme(), ThemePreset::CatppuccinLatte);
+
+        // 关闭跟随后恢复用户选择。
+        app.settings.follow_system_theme = false;
+        assert_eq!(app.effective_theme(), ThemePreset::Nord);
     }
 
     #[test]
@@ -13350,8 +14169,8 @@ mod tests {
 
         // 正确输入首字后，首格提示应隐藏（留空占位）
         session.type_text("的");
-        let line_after_type = code_hint_overlay_line(&session, &text, None, theme)
-            .expect("输入后仍应生成提示行");
+        let line_after_type =
+            code_hint_overlay_line(&session, &text, None, theme).expect("输入后仍应生成提示行");
         // 首格提示应为空格字符串
         let first_cell_text = &line_after_type.spans[0].content;
         assert!(
@@ -13361,8 +14180,8 @@ mod tests {
 
         // 退格回改后，提示重现
         session.backspace();
-        let line_after_backspace = code_hint_overlay_line(&session, &text, None, theme)
-            .expect("退格后仍应生成提示行");
+        let line_after_backspace =
+            code_hint_overlay_line(&session, &text, None, theme).expect("退格后仍应生成提示行");
         let first_span_revived = line_after_backspace
             .spans
             .iter()
@@ -13433,18 +14252,24 @@ mod tests {
         let line_with_foreign = code_hint_overlay_line(&session, &text, Some(&foreign_dict), theme)
             .expect("配置外部方案时仍应生成提示行");
         assert!(
-            line_with_foreign.spans.iter().any(|s| s.content.contains("ky")),
+            line_with_foreign
+                .spans
+                .iter()
+                .any(|s| s.content.contains("ky")),
             "空明码一击词不应被外部方案词典覆盖"
         );
         assert!(
-            !line_with_foreign.spans.iter().any(|s| s.content.contains("xkhr")),
+            !line_with_foreign
+                .spans
+                .iter()
+                .any(|s| s.content.contains("xkhr")),
             "空明码一击词不应显示外部方案的编码"
         );
 
         // 3. 正确输入首词后，首格提示应隐藏（留空占位）
         session.type_text("可以");
-        let line_after_type = code_hint_overlay_line(&session, &text, None, theme)
-            .expect("输入后仍应生成提示行");
+        let line_after_type =
+            code_hint_overlay_line(&session, &text, None, theme).expect("输入后仍应生成提示行");
         let first_cell_text = &line_after_type.spans[0].content;
         assert!(
             first_cell_text.chars().all(|c| c == ' '),
@@ -13548,11 +14373,14 @@ mod tests {
             .iter()
             .find(|s| s.content == "f")
             .expect("提示行应包含单字中对应的一击字 f span");
-        assert_eq!(f_span.style.fg, Some(color(theme.hand_left)), "中(f)应为左手粉色");
+        assert_eq!(
+            f_span.style.fg,
+            Some(color(theme.hand_left)),
+            "中(f)应为左手粉色"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
-
 
     #[test]
     fn code_hint_overlay_hides_typed_word_and_reveals_on_backspace() {
@@ -13627,8 +14455,9 @@ mod tests {
                    生活\twvi\n社会\twpww\n主义\tuyit\n事业\tsira\n发展\tvzoi\n越来越好\tylyh\n";
         let dict = SchemeDict::parse(tsv);
         let max_width = 12; // 窄：约 2 个双字词一行
-        let (grid, _cursor) = code_hint_grid_text(&session, &text, Some(&dict), theme, false, max_width)
-            .expect("非内置长文应生成双行词格");
+        let (grid, _cursor) =
+            code_hint_grid_text(&session, &text, Some(&dict), theme, false, max_width)
+                .expect("非内置长文应生成双行词格");
         let lines: Vec<String> = grid
             .lines
             .iter()
@@ -13717,8 +14546,9 @@ mod tests {
             )
             .unwrap();
             let session = Session::new(&text.content);
-            let (grid, _cursor) = code_hint_grid_text(&session, &text, Some(&dict), theme, false, 40)
-                .unwrap_or_else(|| panic!("[{label}] 应生成词格"));
+            let (grid, _cursor) =
+                code_hint_grid_text(&session, &text, Some(&dict), theme, false, 40)
+                    .unwrap_or_else(|| panic!("[{label}] 应生成词格"));
             let joined: String = grid
                 .lines
                 .iter()
@@ -13747,13 +14577,33 @@ mod tests {
         let rows: Vec<Vec<usize>> = vec![vec![0, 1], vec![2, 3], vec![4, 5]];
 
         // 光标落在词单元内部 → 命中该词所在行。
-        assert_eq!(grid_cursor_line(&word_ranges, 8, &rows), Some(5), "词4 在第2行 → 正文行 5");
-        assert_eq!(grid_cursor_line(&word_ranges, 3, &rows), Some(1), "词1 在第0行 → 正文行 1");
+        assert_eq!(
+            grid_cursor_line(&word_ranges, 8, &rows),
+            Some(5),
+            "词4 在第2行 → 正文行 5"
+        );
+        assert_eq!(
+            grid_cursor_line(&word_ranges, 3, &rows),
+            Some(1),
+            "词1 在第0行 → 正文行 1"
+        );
         // 光标恰落在词边界（= 上一词尾 = 下一词头）→ 归到下一词（正在打的词进入视野）。
-        assert_eq!(grid_cursor_line(&word_ranges, 2, &rows), Some(1), "边界 0/1 → 词1 → 正文行 1");
-        assert_eq!(grid_cursor_line(&word_ranges, 4, &rows), Some(3), "边界 1/2 → 词2 → 正文行 3");
+        assert_eq!(
+            grid_cursor_line(&word_ranges, 2, &rows),
+            Some(1),
+            "边界 0/1 → 词1 → 正文行 1"
+        );
+        assert_eq!(
+            grid_cursor_line(&word_ranges, 4, &rows),
+            Some(3),
+            "边界 1/2 → 词2 → 正文行 3"
+        );
         // 打完全文（光标 = 末词尾）仍定位末词。
-        assert_eq!(grid_cursor_line(&word_ranges, 12, &rows), Some(5), "全文打完 → 末词 → 正文行 5");
+        assert_eq!(
+            grid_cursor_line(&word_ranges, 12, &rows),
+            Some(5),
+            "全文打完 → 末词 → 正文行 5"
+        );
         // 空分行 → 无光标行。
         assert_eq!(grid_cursor_line(&word_ranges, 0, &[]), None);
     }
@@ -13779,8 +14629,15 @@ mod tests {
                    生活\twvi\n社会\twpww\n主义\tuyit\n事业\tsira\n发展\tvzoi\n越来越好\tylyh\n";
         let dict = SchemeDict::parse(tsv);
         let max_width = 12u16; // 窄：放大终端下的近似列数
-        let (grid, cursor_line) = code_hint_grid_text(&session, &text, Some(&dict), theme, false, max_width as usize)
-            .expect("长文应生成双行词格");
+        let (grid, cursor_line) = code_hint_grid_text(
+            &session,
+            &text,
+            Some(&dict),
+            theme,
+            false,
+            max_width as usize,
+        )
+        .expect("长文应生成双行词格");
         let inner_height = 10u16;
 
         // 固定公式：光标真实网格行居中 → 光标行必落在可视窗口内。
@@ -14060,10 +14917,22 @@ mod tests {
 
     #[test]
     fn is_open_oxcup_maps_n_key() {
-        assert!(is_open_oxcup(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)));
-        assert!(is_open_oxcup(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE)));
-        assert!(!is_open_oxcup(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL)));
-        assert!(!is_open_oxcup(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)));
+        assert!(is_open_oxcup(KeyEvent::new(
+            KeyCode::Char('n'),
+            KeyModifiers::NONE
+        )));
+        assert!(is_open_oxcup(KeyEvent::new(
+            KeyCode::Char('N'),
+            KeyModifiers::NONE
+        )));
+        assert!(!is_open_oxcup(KeyEvent::new(
+            KeyCode::Char('n'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_open_oxcup(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE
+        )));
     }
 
     #[test]
@@ -14577,7 +15446,13 @@ mod tests {
         assert!(matches!(app.text.source, TextSource::Online { .. }));
         // 在线赛文下载成功后应先进入三秒准备倒计时，而非直接开打。
         assert!(
-            matches!(app.state, AppState::Countdown { source: CountdownSource::Online, .. }),
+            matches!(
+                app.state,
+                AppState::Countdown {
+                    source: CountdownSource::Online,
+                    ..
+                }
+            ),
             "在线赛文应进入倒计时（CountdownSource::Online），当前为其他状态"
         );
     }
@@ -14635,16 +15510,10 @@ mod tests {
         app.download_online(CompetitionType::Jisu);
         handle.join().unwrap();
         assert!(app.online_loading.is_none());
-        assert_eq!(
-            app.online_error.as_deref(),
-            Some("赛文内容为空或仅含空白")
-        );
+        assert_eq!(app.online_error.as_deref(), Some("赛文内容为空或仅含空白"));
         // 旧赛文保持不变，且未进入倒计时。
         assert_eq!(app.text.content, "旧赛文");
-        assert!(!matches!(
-            app.state,
-            AppState::Countdown { .. }
-        ));
+        assert!(!matches!(app.state, AppState::Countdown { .. }));
     }
 
     #[test]
@@ -14931,7 +15800,10 @@ mod tests {
         };
 
         let content = render_buffer_text(&app, 100, 30);
-        assert!(!content.contains("速度85.2"), "不应重复展示分享文本里的指标");
+        assert!(
+            !content.contains("速度85.2"),
+            "不应重复展示分享文本里的指标"
+        );
         assert!(content.contains("排名:第5名·已上传"), "应显示排名行");
         assert!(content.contains("已复制到剪贴板"), "应显示已复制提示");
     }
@@ -15640,7 +16512,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let clean = content.replace(' ', "");
-        assert!(clean.contains("快捷键"), "排行榜应渲染底部快捷键栏标题「快捷键」");
+        assert!(
+            clean.contains("快捷键"),
+            "排行榜应渲染底部快捷键栏标题「快捷键」"
+        );
         assert!(clean.contains("返回"), "快捷键栏应包含「返回」提示");
         assert!(clean.contains("刷新"), "快捷键栏应包含「刷新」提示");
         assert!(clean.contains("切换"), "快捷键栏应包含「切换」提示");
@@ -15680,7 +16555,9 @@ mod tests {
         let mut app = test_app(file_text("x"));
         app.state = AppState::OnlineRank(state);
         // 默认全显：把「输入法」藏起来，验证勾选框反映显隐。
-        app.settings.rank_columns.set_visible(RankColumnId::InputMethod, false);
+        app.settings
+            .rank_columns
+            .set_visible(RankColumnId::InputMethod, false);
         app.rank_column_modal = Some(RankColumnModal::default());
 
         let backend = ratatui::backend::TestBackend::new(80, 24);
@@ -15727,23 +16604,24 @@ mod tests {
         assert_eq!(config.visible_count(), total, "默认应全部列可见");
 
         // 选中「速度」列，Space 隐藏它。
-        let mut modal = RankColumnModal { selected: speed_idx };
-        let action = rank_column_modal_input(
-            &mut modal,
-            &mut config,
-            KeyEvent::from(KeyCode::Char(' ')),
-        );
+        let mut modal = RankColumnModal {
+            selected: speed_idx,
+        };
+        let action =
+            rank_column_modal_input(&mut modal, &mut config, KeyEvent::from(KeyCode::Char(' ')));
         assert!(matches!(action, RankColumnModalAction::None));
-        assert!(!config.is_visible(RankColumnId::Speed), "Space 后应隐藏速度列");
+        assert!(
+            !config.is_visible(RankColumnId::Speed),
+            "Space 后应隐藏速度列"
+        );
         assert_eq!(config.visible_count(), total - 1);
 
         // 再按 Space 恢复显示。
-        rank_column_modal_input(
-            &mut modal,
-            &mut config,
-            KeyEvent::from(KeyCode::Char(' ')),
+        rank_column_modal_input(&mut modal, &mut config, KeyEvent::from(KeyCode::Char(' ')));
+        assert!(
+            config.is_visible(RankColumnId::Speed),
+            "再次 Space 应恢复显示"
         );
-        assert!(config.is_visible(RankColumnId::Speed), "再次 Space 应恢复显示");
         assert_eq!(config.visible_count(), total);
 
         // 隐藏到仅剩 1 列后，Space 隐藏最后一列应被拒绝。
@@ -15754,11 +16632,7 @@ mod tests {
         }
         assert_eq!(config.visible_count(), 1, "应只剩输入法列");
         let mut last = RankColumnModal { selected: im_idx };
-        rank_column_modal_input(
-            &mut last,
-            &mut config,
-            KeyEvent::from(KeyCode::Char(' ')),
-        );
+        rank_column_modal_input(&mut last, &mut config, KeyEvent::from(KeyCode::Char(' ')));
         assert!(
             config.is_visible(RankColumnId::InputMethod),
             "至少应保留 1 列可见，最后一列不允许被隐藏"
@@ -15768,17 +16642,18 @@ mod tests {
         // ↑/↓ 在边界取模回绕。
         let mut wrap = RankColumnModal { selected: 0 };
         rank_column_modal_input(&mut wrap, &mut config, KeyEvent::from(KeyCode::Up));
-        assert_eq!(wrap.selected, RankColumnId::ALL.len() - 1, "上移到顶应回绕到末列");
+        assert_eq!(
+            wrap.selected,
+            RankColumnId::ALL.len() - 1,
+            "上移到顶应回绕到末列"
+        );
         rank_column_modal_input(&mut wrap, &mut config, KeyEvent::from(KeyCode::Down));
         assert_eq!(wrap.selected, 0, "下移到末应回绕到首列");
 
         // Esc 返回 Close 动作。
         let mut esc_modal = RankColumnModal::default();
-        let close = rank_column_modal_input(
-            &mut esc_modal,
-            &mut config,
-            KeyEvent::from(KeyCode::Esc),
-        );
+        let close =
+            rank_column_modal_input(&mut esc_modal, &mut config, KeyEvent::from(KeyCode::Esc));
         assert!(matches!(close, RankColumnModalAction::Close));
     }
 
@@ -15816,7 +16691,9 @@ mod tests {
         let mut app = test_app(file_text("x"));
         app.state = AppState::OnlineRank(state);
         // 隐藏「输入法」列，保留其余列。
-        app.settings.rank_columns.set_visible(RankColumnId::InputMethod, false);
+        app.settings
+            .rank_columns
+            .set_visible(RankColumnId::InputMethod, false);
         assert_eq!(
             app.settings.rank_columns.visible_count(),
             RankColumnId::ALL.len() - 1
@@ -15916,9 +16793,7 @@ mod tests {
         for y in 0..buffer.area.height {
             for x in 0..buffer.area.width {
                 let sym = buffer[(x, y)].symbol();
-                if want_glyphs.contains(&sym)
-                    && buffer[(x, y)].style().fg != Some(palette.accent)
-                {
+                if want_glyphs.contains(&sym) && buffer[(x, y)].style().fg != Some(palette.accent) {
                     highlighted = false;
                 }
             }
@@ -15963,7 +16838,10 @@ mod tests {
             .join("\n")
             .replace(' ', "");
         assert!(clean.contains("加载失败：连接超时"), "应展示具体错误");
-        assert!(clean.contains("（按R重试）") || clean.contains("重试"), "应提示按 R 重试");
+        assert!(
+            clean.contains("（按R重试）") || clean.contains("重试"),
+            "应提示按 R 重试"
+        );
     }
 
     // #107：未登录降级为公开榜提示，且不展示个人名次条。
@@ -16324,8 +17202,14 @@ mod tests {
             "暂停态提示栏不应再有「Enter 执行」：{paused}"
         );
         // 仍应保留 l 作为执行键提示。
-        assert!(ready.contains("l 执行"), "就绪态提示栏应保留「l 执行」：{ready}");
-        assert!(paused.contains("l 执行"), "暂停态提示栏应保留「l 执行」：{paused}");
+        assert!(
+            ready.contains("l 执行"),
+            "就绪态提示栏应保留「l 执行」：{ready}"
+        );
+        assert!(
+            paused.contains("l 执行"),
+            "暂停态提示栏应保留「l 执行」：{paused}"
+        );
     }
 
     #[test]
@@ -17060,7 +17944,10 @@ mod tests {
             generate_live_keyboard_lines(&kb, KeyboardMode::Staggered, &palette, idle_time, 80);
         let restored_row2 = &restored_lines[2];
         for span in &restored_row2.spans {
-            assert_ne!(span.content, "[A]", "超时后不应再是单个 [A] span，应拆分为常态括号与字母");
+            assert_ne!(
+                span.content, "[A]",
+                "超时后不应再是单个 [A] span，应拆分为常态括号与字母"
+            );
         }
     }
 
@@ -17803,8 +18690,7 @@ mod tests {
         let mut app = test_app(text);
         app.sidebar_visible = false;
 
-        let mut term =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
 
         // 进度 0：对照区可见正文
         term.draw(|f| ui(f, &app)).unwrap();
@@ -17818,10 +18704,7 @@ mod tests {
 
         // 在线赛文对照区应随打字下滚：两时刻可见正文不同，
         // 且第 500 字处的标记应已进入对照区可见范围。
-        assert_ne!(
-            ref0, ref500,
-            "在线赛文对照区应随打字下滚，可见正文应改变"
-        );
+        assert_ne!(ref0, ref500, "在线赛文对照区应随打字下滚，可见正文应改变");
         assert!(
             ref500.contains(&marker_str),
             "对照区应已滚动到第 500 字附近，包含标记 {}",
@@ -17886,8 +18769,7 @@ mod tests {
         };
         let mut app = test_app(text); // 保留默认侧边栏可见，贴近真实使用
 
-        let mut term =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
 
         // 打入 400 字（跨越多行，触发滚动）
         let prefix: String = long_raw.chars().take(400).collect();
@@ -18347,6 +19229,8 @@ mod tests {
         app.enter_settings();
         app.settings_focus = FOCUS_THEME;
         app.settings_focus = move_focus(app.settings_focus, 1);
+        assert_eq!(app.settings_focus, FOCUS_FOLLOW_SYSTEM);
+        app.settings_focus = move_focus(app.settings_focus, 1);
         assert_eq!(app.settings_focus, FOCUS_RATIO);
         let ratio_before = app.settings.reference_ratio;
         app.adjust_ratio(5);
@@ -18601,6 +19485,35 @@ mod tests {
         activate_sidebar_menu_item(&mut app, &mut terminal).unwrap();
 
         assert!(matches!(app.state, AppState::Sponsor));
+    }
+
+    #[test]
+    fn test_profile_switch_isolates_settings() {
+        let mut app = test_app(file_text("测试配置档"));
+        // 默认档设为非默认外观并落盘。
+        app.settings.theme = ThemePreset::Nord;
+        app.settings.reference_ratio = 70;
+        app.settings_store.save(&app.settings).unwrap();
+
+        // 新建具名配置档：应从未调整的默认值起步。
+        app.switch_profile(Some("工作"));
+        assert_eq!(app.settings_store.profile(), Some("工作"));
+        assert_eq!(app.settings.theme, ThemePreset::CatppuccinMocha);
+        assert_eq!(app.settings.reference_ratio, 62);
+
+        // 在工作档内修改并落盘。
+        app.settings.reference_ratio = 40;
+        app.settings_store.save(&app.settings).unwrap();
+
+        // 切回默认档：恢复默认档的独立设置。
+        app.switch_profile(None);
+        assert_eq!(app.settings_store.profile(), None);
+        assert_eq!(app.settings.theme, ThemePreset::Nord);
+        assert_eq!(app.settings.reference_ratio, 70);
+
+        // 再切回工作档：恢复工作档的独立设置。
+        app.switch_profile(Some("工作"));
+        assert_eq!(app.settings.reference_ratio, 40);
     }
 
     #[test]
@@ -18949,12 +19862,23 @@ mod tests {
         // 获取第 1 组字符
         let group_size = app.settings.group_size as usize;
         let first_char: String = app.text.content.chars().take(1).collect();
-        let rest_group: String = app.text.content.chars().skip(1).take(group_size - 1).collect();
+        let rest_group: String = app
+            .text
+            .content
+            .chars()
+            .skip(1)
+            .take(group_size - 1)
+            .collect();
 
         // 模拟打首字（t = 0s）与后续字（t = 10s），耗时 10 秒（实际速度 60 WPM < 100 WPM，击键 1.0 < 100.0 KPS，必然未达标）
         app.touch_typing();
-        app.session.type_text_with_strokes_at(&first_char, 1, Duration::ZERO);
-        app.session.type_text_with_strokes_at(&rest_group, (group_size - 1) as u32, Duration::from_secs(10));
+        app.session
+            .type_text_with_strokes_at(&first_char, 1, Duration::ZERO);
+        app.session.type_text_with_strokes_at(
+            &rest_group,
+            (group_size - 1) as u32,
+            Duration::from_secs(10),
+        );
 
         // 捕获未达标
         let failure = app.session.take_target_failure().expect("必须触发未达标");
@@ -19003,7 +19927,11 @@ mod tests {
 
         // 慢速打完本组（用时 30 秒，WPM = 20 < 100 必然未达标）
         app.touch_typing();
-        app.session.type_text_with_strokes_at(&group_str, group_str.chars().count() as u32, Duration::from_secs(30));
+        app.session.type_text_with_strokes_at(
+            &group_str,
+            group_str.chars().count() as u32,
+            Duration::from_secs(30),
+        );
 
         assert!(app.session.take_target_failure().is_some());
         assert_eq!(app.session.len(), 0);
@@ -19011,7 +19939,10 @@ mod tests {
 
         let shuffled_group = app.session.current_group_target_chars();
         let shuffled_str: String = shuffled_group.iter().collect();
-        assert_ne!(shuffled_str, group_str, "开启 retry_shuffle 未达标后当前组字符顺序必须改变");
+        assert_ne!(
+            shuffled_str, group_str,
+            "开启 retry_shuffle 未达标后当前组字符顺序必须改变"
+        );
     }
 
     #[test]
@@ -19035,7 +19966,10 @@ mod tests {
         app.session.type_text(&rest);
 
         // 验证捕获未达标且提示包含 "含错字/回改" 与 "已打乱重置"
-        let failure = app.session.take_target_failure().expect("发生回改必须触发未达标");
+        let failure = app
+            .session
+            .take_target_failure()
+            .expect("发生回改必须触发未达标");
         assert!(failure.has_edits);
         let notice = failure.format_notice();
         assert!(notice.contains("含错字/回改"));
@@ -19074,15 +20008,27 @@ mod tests {
         // 模拟打完并通过第 1 组（首字 0s，后续 1s，用时 1 秒，KPS = 10.0 >= 4.0）
         let group_size = app.settings.group_size as usize;
         let first_char: String = app.text.content.chars().take(1).collect();
-        let rest_group: String = app.text.content.chars().skip(1).take(group_size - 1).collect();
+        let rest_group: String = app
+            .text
+            .content
+            .chars()
+            .skip(1)
+            .take(group_size - 1)
+            .collect();
         app.touch_typing();
-        app.session.type_text_with_strokes_at(&first_char, 1, Duration::ZERO);
-        app.session.type_text_with_strokes_at(&rest_group, (group_size - 1) as u32, Duration::from_secs(1));
+        app.session
+            .type_text_with_strokes_at(&first_char, 1, Duration::ZERO);
+        app.session.type_text_with_strokes_at(
+            &rest_group,
+            (group_size - 1) as u32,
+            Duration::from_secs(1),
+        );
         assert_eq!(app.session.completed_groups(), 1);
         assert!(!app.session.is_empty());
 
         // 模拟第 2 组未达标触发通知
-        app.target_failure_notice = Some("未达标 (击键: 2.4/4.0) — 已重置，请直接打字重打本组".to_string());
+        app.target_failure_notice =
+            Some("未达标 (击键: 2.4/4.0) — 已重置，请直接打字重打本组".to_string());
 
         let backend = ratatui::backend::TestBackend::new(100, 30);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -19114,14 +20060,28 @@ mod tests {
 
         let group_size = app.settings.group_size as usize;
         let first_char: String = app.text.content.chars().take(1).collect();
-        let rest_group: String = app.text.content.chars().skip(1).take(group_size - 1).collect();
+        let rest_group: String = app
+            .text
+            .content
+            .chars()
+            .skip(1)
+            .take(group_size - 1)
+            .collect();
 
         // 用时 10 秒打完（首字 0s，后续 10s），击键 1.0 < 8.0
         app.touch_typing();
-        app.session.type_text_with_strokes_at(&first_char, 1, Duration::ZERO);
-        app.session.type_text_with_strokes_at(&rest_group, (group_size - 1) as u32, Duration::from_secs(10));
+        app.session
+            .type_text_with_strokes_at(&first_char, 1, Duration::ZERO);
+        app.session.type_text_with_strokes_at(
+            &rest_group,
+            (group_size - 1) as u32,
+            Duration::from_secs(10),
+        );
 
-        let failure = app.session.take_target_failure().expect("仅设 target_kps 且未达标时必须判定失败");
+        let failure = app
+            .session
+            .take_target_failure()
+            .expect("仅设 target_kps 且未达标时必须判定失败");
         assert_eq!(failure.target_kps, 8.0);
         assert_eq!(failure.target_wpm, 0.0);
         assert!(failure.format_notice().contains("击键:"));
@@ -19134,10 +20094,19 @@ mod tests {
         app_wpm.restart();
 
         app_wpm.touch_typing();
-        app_wpm.session.type_text_with_strokes_at(&first_char, 1, Duration::ZERO);
-        app_wpm.session.type_text_with_strokes_at(&rest_group, (group_size - 1) as u32, Duration::from_secs(10));
+        app_wpm
+            .session
+            .type_text_with_strokes_at(&first_char, 1, Duration::ZERO);
+        app_wpm.session.type_text_with_strokes_at(
+            &rest_group,
+            (group_size - 1) as u32,
+            Duration::from_secs(10),
+        );
 
-        let failure_wpm = app_wpm.session.take_target_failure().expect("仅设 target_wpm 且未达标时必须判定失败");
+        let failure_wpm = app_wpm
+            .session
+            .take_target_failure()
+            .expect("仅设 target_wpm 且未达标时必须判定失败");
         assert_eq!(failure_wpm.target_wpm, 120.0);
         assert_eq!(failure_wpm.target_kps, 0.0);
         assert!(failure_wpm.format_notice().contains("速度:"));
@@ -19201,11 +20170,7 @@ mod scheme_hot_reload_tests {
         let dir = tmp("scheme");
         let schema = dir.join("demo.schema.yaml");
         let dict = dir.join("demo.dict.yaml");
-        std::fs::write(
-            &schema,
-            "schema:\n  name: Demo\n  schema_id: demo\n",
-        )
-        .unwrap();
+        std::fs::write(&schema, "schema:\n  name: Demo\n  schema_id: demo\n").unwrap();
         // 初始词典：文→vw，化→ah
         std::fs::write(&dict, "---\nname: demo\n...\n\n文\tvw\n化\tah\n").unwrap();
 
@@ -19285,7 +20250,9 @@ mod scheme_hot_reload_tests {
         }
         assert!(loaded, "首次方案加载应成功（与开关无关）");
         assert_eq!(
-            app.scheme_dict.as_ref().and_then(|d| d.get_primary_code("文")),
+            app.scheme_dict
+                .as_ref()
+                .and_then(|d| d.get_primary_code("文")),
             Some("vw")
         );
         // 开关关闭时不应对源文件建监控。
@@ -19304,7 +20271,9 @@ mod scheme_hot_reload_tests {
             app.poll_scheme_loader();
         }
         assert_eq!(
-            app.scheme_dict.as_ref().and_then(|d| d.get_primary_code("新")),
+            app.scheme_dict
+                .as_ref()
+                .and_then(|d| d.get_primary_code("新")),
             None,
             "开关关闭时改动源文件不应触发热重载"
         );
@@ -19459,11 +20428,7 @@ mod scheme_hot_reload_tests {
 
         // 修复部署：还原为合法词典并新增「新→xx」
         std::fs::remove_dir(&dict).unwrap();
-        std::fs::write(
-            &dict,
-            "---\nname: demo\n...\n\n文\tvw\n化\the\n新\txx\n",
-        )
-        .unwrap();
+        std::fs::write(&dict, "---\nname: demo\n...\n\n文\tvw\n化\the\n新\txx\n").unwrap();
 
         let mut recovered = false;
         for _ in 0..60 {
@@ -19552,10 +20517,7 @@ mod scheme_hot_reload_tests {
                 break;
             }
         }
-        assert!(
-            reloaded,
-            "改动 import 进来的用户表后，热重载应把新码吃进来"
-        );
+        assert!(reloaded, "改动 import 进来的用户表后，热重载应把新码吃进来");
     }
 }
 
@@ -19803,10 +20765,7 @@ mod scheme_hot_reload_regression_tests {
                 .and_then(|d| d.get_primary_code("新"))
                 == Some("xx")
         });
-        assert!(
-            ok,
-            "(1) 变更被 watch 文件应触发热重载并使新词条生效"
-        );
+        assert!(ok, "(1) 变更被 watch 文件应触发热重载并使新词条生效");
     }
 
     // (2) 部署坏 YAML → 旧方案被保留
@@ -19876,10 +20835,7 @@ mod scheme_hot_reload_regression_tests {
                 .and_then(|d| d.get_primary_code("新"))
                 == Some("xx")
         });
-        assert!(
-            ok,
-            "(3) 热重载应重新派发并从磁盘读取新内容"
-        );
+        assert!(ok, "(3) 热重载应重新派发并从磁盘读取新内容");
 
         // 断言 scheme_dict 来自磁盘（含新词条），且未命中陈旧伪造缓存
         assert_eq!(
@@ -19897,10 +20853,7 @@ mod scheme_hot_reload_regression_tests {
         );
 
         // 断言缓存已被驱逐并重新派发填充为磁盘内容
-        let cached = app
-            .scheme_cache
-            .get("demo")
-            .expect("(3) 缓存应被重新填充");
+        let cached = app.scheme_cache.get("demo").expect("(3) 缓存应被重新填充");
         assert_eq!(cached.get_primary_code("新"), Some("xx"));
         assert!(
             cached.get_primary_code("缓存").is_none(),
@@ -19974,8 +20927,8 @@ mod scheme_hot_reload_regression_tests {
 
 #[cfg(test)]
 mod dot_matrix_tests {
-    use super::*;
     use super::tests::test_app;
+    use super::*;
 
     #[test]
     fn test_render_dot_matrix_single_chars_wide_screen() {
@@ -19983,12 +20936,7 @@ mod dot_matrix_tests {
         let session = Session::new(&text.content);
         let theme = Theme::preset(ThemePreset::CatppuccinMocha);
         let res = render_dot_matrix_single_chars(
-            &session,
-            &text,
-            theme,
-            false,
-            false,
-            None,
+            &session, &text, theme, false, false, None,
             110, // 宽屏，容纳 1 行 10 字（98 列）
             15,
         );
@@ -20011,12 +20959,7 @@ mod dot_matrix_tests {
         let session = Session::new(&text.content);
         let theme = Theme::preset(ThemePreset::CatppuccinMocha);
         let res = render_dot_matrix_single_chars(
-            &session,
-            &text,
-            theme,
-            false,
-            false,
-            None,
+            &session, &text, theme, false, false, None,
             70, // 普通屏，单行 98 列放不下，折为两行（5+5 字，每行 48 列）
             15,
         );
@@ -20027,7 +20970,10 @@ mod dot_matrix_tests {
             .iter()
             .filter(|l| !l.spans.is_empty() && l.spans.iter().any(|s| !s.content.trim().is_empty()))
             .count();
-        assert_eq!(non_empty_lines, 8, "两行大字应有 8 行非空盲文点阵行（4 + 4）");
+        assert_eq!(
+            non_empty_lines, 8,
+            "两行大字应有 8 行非空盲文点阵行（4 + 4）"
+        );
     }
 
     #[test]
@@ -20036,13 +20982,7 @@ mod dot_matrix_tests {
         let session = Session::new(&text.content);
         let theme = Theme::preset(ThemePreset::CatppuccinMocha);
         let res = render_dot_matrix_single_chars(
-            &session,
-            &text,
-            theme,
-            false,
-            false,
-            None,
-            70,
+            &session, &text, theme, false, false, None, 70,
             6, // 宽度仅 70（放不下单行 98），高度仅 6（放不下双行 9），触发回退
         );
         assert!(res.is_some(), "极小窗口应安全回退");
@@ -20061,14 +21001,8 @@ mod dot_matrix_tests {
         let session = Session::new(&text.content);
         let theme = Theme::preset(ThemePreset::CatppuccinMocha);
         let res = render_dot_matrix_single_chars(
-            &session,
-            &text,
-            theme,
-            false,
-            true, // 开启提示
-            None,
-            120,
-            20,
+            &session, &text, theme, false, true, // 开启提示
+            None, 120, 20,
         );
         assert!(res.is_some());
         let text_lines = res.unwrap();
@@ -20090,27 +21024,29 @@ mod dot_matrix_tests {
         let session = Session::new(&text.content);
         let theme = Theme::preset(ThemePreset::CatppuccinMocha);
         let res = render_dot_matrix_single_chars(
-            &session,
-            &text,
-            theme,
-            true, // bold
-            false,
-            None,
-            120,
-            20,
+            &session, &text, theme, true, // bold
+            false, None, 120, 20,
         );
         assert!(res.is_some());
         let text_lines = res.unwrap();
         let text_color = color(theme.text);
         let accent_color = color(theme.accent);
-        let has_text_colored_span = text_lines.lines.iter().any(|l| {
-            l.spans.iter().any(|s| s.style.fg == Some(text_color))
-        });
-        let has_accent_colored_span = text_lines.lines.iter().any(|l| {
-            l.spans.iter().any(|s| s.style.fg == Some(accent_color))
-        });
-        assert!(has_text_colored_span, "未打字符应使用明亮的主题前景色 theme.text");
-        assert!(has_accent_colored_span, "当前待打字应使用 theme.accent 高亮");
+        let has_text_colored_span = text_lines
+            .lines
+            .iter()
+            .any(|l| l.spans.iter().any(|s| s.style.fg == Some(text_color)));
+        let has_accent_colored_span = text_lines
+            .lines
+            .iter()
+            .any(|l| l.spans.iter().any(|s| s.style.fg == Some(accent_color)));
+        assert!(
+            has_text_colored_span,
+            "未打字符应使用明亮的主题前景色 theme.text"
+        );
+        assert!(
+            has_accent_colored_span,
+            "当前待打字应使用 theme.accent 高亮"
+        );
     }
 
     #[test]
@@ -20119,14 +21055,7 @@ mod dot_matrix_tests {
         let session = Session::new(&text.content);
         let theme = Theme::preset(ThemePreset::CatppuccinMocha);
         let res = render_dot_matrix_typing_single_chars(
-            &session,
-            &text,
-            theme,
-            false,
-            false,
-            15,
-            110,
-            15,
+            &session, &text, theme, false, false, 15, 110, 15,
         );
         assert!(res.is_some(), "宽屏空跟打区应成功渲染");
         let (text_lines, (col, line)) = res.unwrap();
@@ -20156,14 +21085,7 @@ mod dot_matrix_tests {
         let first_char = text.content.chars().next().unwrap();
         session.type_text(&first_char.to_string());
         let res_correct = render_dot_matrix_typing_single_chars(
-            &session,
-            &text,
-            theme,
-            false,
-            false,
-            15,
-            110,
-            15,
+            &session, &text, theme, false, false, 15, 110, 15,
         );
         assert!(res_correct.is_some());
         let (lines_correct, (c_col, c_line)) = res_correct.unwrap();
@@ -20171,7 +21093,9 @@ mod dot_matrix_tests {
         let has_green_braille = lines_correct.lines.iter().any(|l| {
             l.spans.iter().any(|s| {
                 s.style.fg == Some(correct_color)
-                    && s.content.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+                    && s.content
+                        .chars()
+                        .any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
             })
         });
         assert!(has_green_braille, "打对字符应显示绿色盲文大字");
@@ -20183,14 +21107,7 @@ mod dot_matrix_tests {
         session.backspace();
         session.type_text("错");
         let res_wrong = render_dot_matrix_typing_single_chars(
-            &session,
-            &text,
-            theme,
-            false,
-            false,
-            15,
-            110,
-            15,
+            &session, &text, theme, false, false, 15, 110, 15,
         );
         assert!(res_wrong.is_some());
         let (lines_wrong, (w_col, w_line)) = res_wrong.unwrap();
@@ -20198,7 +21115,9 @@ mod dot_matrix_tests {
         let has_red_braille = lines_wrong.lines.iter().any(|l| {
             l.spans.iter().any(|s| {
                 s.style.fg == Some(wrong_color)
-                    && s.content.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+                    && s.content
+                        .chars()
+                        .any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
             })
         });
         assert!(has_red_braille, "打错字符应显示红色盲文大字");
@@ -20217,16 +21136,8 @@ mod dot_matrix_tests {
         for c in text.content.chars().take(5) {
             session.type_text(&c.to_string());
         }
-        let res = render_dot_matrix_typing_single_chars(
-            &session,
-            &text,
-            theme,
-            false,
-            false,
-            15,
-            70,
-            15,
-        );
+        let res =
+            render_dot_matrix_typing_single_chars(&session, &text, theme, false, false, 15, 70, 15);
         assert!(res.is_some());
         let (_lines, (col, line)) = res.unwrap();
         // row2_w = 48, left_pad = (70 - 48) / 2 = 11
@@ -20243,16 +21154,8 @@ mod dot_matrix_tests {
         let session = Session::new(&text.content);
         let theme = Theme::preset(ThemePreset::CatppuccinMocha);
         // 高度仅 6，不足以排版 9 行双行大字
-        let res = render_dot_matrix_typing_single_chars(
-            &session,
-            &text,
-            theme,
-            false,
-            false,
-            6,
-            70,
-            6,
-        );
+        let res =
+            render_dot_matrix_typing_single_chars(&session, &text, theme, false, false, 6, 70, 6);
         assert!(res.is_none(), "高度不足时跟打区应返回 None 触发安全回退");
     }
 
@@ -20374,18 +21277,24 @@ mod dot_matrix_tests {
         // 模拟用户输入：开双引号触发成对“”自动解包、后接正文、闭引号使用半角双引号"
         session.type_text("“”呼，终于回来了。\"松了一口气。");
         let statuses = session.original_status();
-        assert!(statuses.iter().all(|(_, s)| *s == Some(CharStatus::Correct)));
+        assert!(
+            statuses
+                .iter()
+                .all(|(_, s)| *s == Some(CharStatus::Correct))
+        );
 
         // 验证 original_line 渲染结果全为 Correct 样式，不包含 Wrong 错字高亮
         let theme = Theme::preset(ThemePreset::Cyberpunk);
         let lines = original_line(&session, &text, theme, false, None);
         for line in &lines.lines {
             for span in &line.spans {
-                assert_ne!(span.style.fg, Some(color(theme.wrong)), "不应出现错字标红: {:?}", span);
+                assert_ne!(
+                    span.style.fg,
+                    Some(color(theme.wrong)),
+                    "不应出现错字标红: {:?}",
+                    span
+                );
             }
         }
     }
 }
-
-
-

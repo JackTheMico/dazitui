@@ -78,6 +78,48 @@ pub struct ErrorPoint {
     pub error_type: ErrorType,
 }
 
+/// 一次上屏提交占据的输入字符区间与提交时刻的累计用时。
+///
+/// 用于赛后专项练习按词归因耗时：词耗时 = 覆盖该词末字的提交时刻 − 该词之前最近一次提交时刻。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitMark {
+    /// 本次上屏在输入中的起始字符下标（含）。
+    pub start: usize,
+    /// 本次上屏在输入中的结束字符下标（不含）。
+    pub end: usize,
+    /// 提交时刻相对会话开始的累计用时。
+    pub elapsed: Duration,
+}
+
+/// 待练词类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrillWordKind {
+    /// 错词：包含错字或回改的词。
+    Wrong,
+    /// 慢词：词内平均单字耗时显著高于本场中位水平。
+    Slow,
+}
+
+/// 赛后专项练习的待练词。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrillWord {
+    /// 原文中的正确写法。
+    pub word: String,
+    /// 归入待练的原因。
+    pub kind: DrillWordKind,
+    /// 严重度：错词为错误次数，慢词为词内平均单字耗时（秒）。
+    pub severity: f64,
+    /// 在原文中的起始字符下标。
+    pub start: usize,
+}
+
+/// 慢词判定阈值：词内平均单字耗时超过本场中位的多少倍。
+pub const SLOW_WORD_FACTOR: f64 = 1.5;
+/// 单个词计入慢词判定的耗时上限（秒），避免 AFK 造成误判。
+pub const SLOW_WORD_MAX_SECS: f64 = 5.0;
+/// 中位基线所需的最少有效词样本数。
+pub const SLOW_WORD_MIN_SAMPLES: usize = 5;
+
 /// 内部记录的打字事件。
 #[derive(Debug, Clone, PartialEq)]
 struct TypingEvent {
@@ -206,7 +248,9 @@ impl TargetFailure {
         let has_kps = self.target_kps > 0.0;
         let has_wpm = self.target_wpm > 0.0;
         let speed_passed = match (has_kps, has_wpm) {
-            (true, true) => self.actual_kps >= self.target_kps || self.actual_wpm >= self.target_wpm,
+            (true, true) => {
+                self.actual_kps >= self.target_kps || self.actual_wpm >= self.target_wpm
+            }
             (true, false) => self.actual_kps >= self.target_kps,
             (false, true) => self.actual_wpm >= self.target_wpm,
             (false, false) => true,
@@ -255,6 +299,7 @@ struct GroupSnapshot {
     phrase_chars: usize,
     key_counts: HashMap<String, u32>,
     edit_details_len: usize,
+    commit_marks_len: usize,
 }
 
 /// 跟打会话状态机。
@@ -275,6 +320,7 @@ pub struct Session {
     phrase_chars: usize,
     key_counts: HashMap<String, u32>,
     edit_details: Vec<char>,
+    commit_marks: Vec<CommitMark>,
     completed_groups: usize,
     group_gated: bool,
     group_bounds: Vec<(usize, usize)>,
@@ -339,6 +385,7 @@ impl Session {
             phrase_chars: 0,
             key_counts: HashMap::new(),
             edit_details: Vec::new(),
+            commit_marks: Vec::new(),
             completed_groups: 0,
             group_gated,
             group_bounds,
@@ -410,7 +457,10 @@ impl Session {
     /// 获取当前组目标字符。
     pub fn current_group_target_chars(&self) -> Vec<char> {
         let (start, end) = self.current_group_bounds();
-        self.original.get(start..end).map(|s| s.to_vec()).unwrap_or_default()
+        self.original
+            .get(start..end)
+            .map(|s| s.to_vec())
+            .unwrap_or_default()
     }
 
     /// 就地随机打乱指定字符区间的顺序（保证不同于打乱前）。
@@ -445,6 +495,7 @@ impl Session {
             phrase_chars: self.phrase_chars,
             key_counts: self.key_counts.clone(),
             edit_details_len: self.edit_details.len(),
+            commit_marks_len: self.commit_marks.len(),
         }
     }
 
@@ -457,6 +508,7 @@ impl Session {
             self.phrase_chars = snap.phrase_chars;
             self.key_counts = snap.key_counts;
             self.edit_details.truncate(snap.edit_details_len);
+            self.commit_marks.truncate(snap.commit_marks_len);
         }
         self.group_start_elapsed = None;
     }
@@ -476,7 +528,11 @@ impl Session {
         } else {
             0.0
         };
-        let snap_strokes = self.group_snapshot.as_ref().map(|s| s.total_strokes).unwrap_or(0);
+        let snap_strokes = self
+            .group_snapshot
+            .as_ref()
+            .map(|s| s.total_strokes)
+            .unwrap_or(0);
         let group_strokes = self.total_strokes.saturating_sub(snap_strokes);
         let group_kps = if dur_secs > 0.0001 {
             group_strokes as f64 / dur_secs
@@ -567,6 +623,13 @@ impl Session {
         }
 
         self.input.extend(chars[..accept_len].iter().copied());
+        if accept_len > 0 {
+            self.commit_marks.push(CommitMark {
+                start,
+                end: start + accept_len,
+                elapsed,
+            });
+        }
 
         let all_statuses = self.align();
         let statuses = all_statuses[start..].to_vec();
@@ -597,8 +660,11 @@ impl Session {
             let (group_start, group_end) = self.current_group_bounds();
             if self.input.len() >= group_end && group_end > group_start {
                 let is_single_char = self.group_bounds.is_empty();
-                let all_correct = (group_start..group_end)
-                    .all(|i| self.input.get(i).is_some_and(|&ic| chars_match(ic, self.original[i])));
+                let all_correct = (group_start..group_end).all(|i| {
+                    self.input
+                        .get(i)
+                        .is_some_and(|&ic| chars_match(ic, self.original[i]))
+                });
 
                 if self.retry_shuffle && is_single_char {
                     let initial_edits = self.group_snapshot.as_ref().map(|s| s.edits).unwrap_or(0);
@@ -616,9 +682,17 @@ impl Session {
                     } else {
                         self.last_target_failure = Some(TargetFailure {
                             actual_wpm: group_wpm,
-                            target_wpm: if self.target_gated { self.target_wpm } else { 0.0 },
+                            target_wpm: if self.target_gated {
+                                self.target_wpm
+                            } else {
+                                0.0
+                            },
                             actual_kps: group_kps,
-                            target_kps: if self.target_gated { self.target_kps } else { 0.0 },
+                            target_kps: if self.target_gated {
+                                self.target_kps
+                            } else {
+                                0.0
+                            },
                             has_edits,
                             has_mismatches,
                             shuffled: true,
@@ -655,7 +729,6 @@ impl Session {
                         self.last_target_failure = None;
                     }
                 }
-
             }
         }
         TypeResult {
@@ -914,6 +987,158 @@ impl Session {
         }
     }
 
+    /// 本次会话的提交级时间标记（按提交先后排列）。
+    pub fn commit_marks(&self) -> &[CommitMark] {
+        &self.commit_marks
+    }
+
+    /// 提取赛后专项练习的待练词（错词 + 慢词）。
+    ///
+    /// `boundaries` 为原文的词边界 `[(start, end), ...]`（字符下标，左闭右开），
+    /// 一般由 `WordIndex::word_boundaries()` 给出。纯标点/空白词会被剔除，单字词保留。
+    ///
+    /// - 错词：词内任一字符曾打错或回改，按词去重后保留错误次数最多的一次。
+    /// - 慢词：词内平均单字耗时超过本场中位 `SLOW_WORD_FACTOR` 倍；
+    ///   中位基线只统计「一次打对」且已完成提交的词；有效样本不足
+    ///   `SLOW_WORD_MIN_SAMPLES` 时不做慢词提取；单词耗时上限 `SLOW_WORD_MAX_SECS`。
+    /// - 去重：错词优先于慢词；同类保留更严重的一次。
+    ///
+    /// 返回顺序：错词优先（按错误次数降序），其后慢词（按平均单字耗时降序），
+    /// 同严重度按原文位置升序。
+    pub fn extract_drill_words(&self, boundaries: &[(usize, usize)]) -> Vec<DrillWord> {
+        let total = self.original.len();
+        if total == 0 || boundaries.is_empty() {
+            return Vec::new();
+        }
+
+        // 逐字错误计数（含错字与回改落点）。
+        let mut error_counts = vec![0u32; total];
+        let mut pos = 0usize;
+        for event in &self.events {
+            match &event.error {
+                Some(ErrorType::Mismatch { .. }) => {
+                    if pos < total {
+                        error_counts[pos] += 1;
+                    }
+                    pos += 1;
+                }
+                Some(ErrorType::Backspace { .. }) => {
+                    if pos > 0 {
+                        pos -= 1;
+                        if pos < total {
+                            error_counts[pos] += 1;
+                        }
+                    }
+                }
+                None => pos += 1,
+            }
+        }
+
+        struct Candidate {
+            start: usize,
+            end: usize,
+            errors: u32,
+            avg_secs: Option<f64>,
+        }
+
+        let mut candidates = Vec::new();
+        let mut baseline = Vec::new();
+        for &(start, end) in boundaries {
+            let start = start.min(total);
+            let end = end.min(total);
+            if end <= start {
+                continue;
+            }
+            let word: String = self.original[start..end].iter().collect();
+            if word.chars().all(|c| c.is_whitespace() || is_punctuation(c)) {
+                continue;
+            }
+            let errors: u32 = error_counts[start..end].iter().sum();
+            let avg_secs = self.word_average_char_secs(start, end);
+            if errors == 0
+                && let Some(avg) = avg_secs
+            {
+                baseline.push(avg);
+            }
+            candidates.push(Candidate {
+                start,
+                end,
+                errors,
+                avg_secs,
+            });
+        }
+
+        let slow_threshold = if baseline.len() >= SLOW_WORD_MIN_SAMPLES {
+            median(&baseline) * SLOW_WORD_FACTOR
+        } else {
+            f64::INFINITY
+        };
+
+        let mut merged: HashMap<String, DrillWord> = HashMap::new();
+        for candidate in candidates {
+            let word: String = self.original[candidate.start..candidate.end]
+                .iter()
+                .collect();
+            let (kind, severity) = if candidate.errors > 0 {
+                (DrillWordKind::Wrong, candidate.errors as f64)
+            } else if let Some(avg) = candidate.avg_secs
+                && avg > slow_threshold
+            {
+                (DrillWordKind::Slow, avg)
+            } else {
+                continue;
+            };
+            let entry = DrillWord {
+                word: word.clone(),
+                kind,
+                severity,
+                start: candidate.start,
+            };
+            match merged.get(&word) {
+                Some(existing) if !drill_word_more_severe(&entry, existing) => {}
+                _ => {
+                    merged.insert(word, entry);
+                }
+            }
+        }
+
+        let mut words: Vec<DrillWord> = merged.into_values().collect();
+        words.sort_by(|a, b| {
+            let kind_rank = |kind: DrillWordKind| match kind {
+                DrillWordKind::Wrong => 0u8,
+                DrillWordKind::Slow => 1u8,
+            };
+            kind_rank(a.kind)
+                .cmp(&kind_rank(b.kind))
+                .then(b.severity.total_cmp(&a.severity))
+                .then(a.start.cmp(&b.start))
+        });
+        words
+    }
+
+    /// 词内平均单字耗时（秒）：完成该词末字的提交时刻 − 该词之前最近一次提交时刻。
+    ///
+    /// 词未被提交完成时返回 `None`；耗时按 `SLOW_WORD_MAX_SECS` 截断。
+    fn word_average_char_secs(&self, start: usize, end: usize) -> Option<f64> {
+        if end <= start {
+            return None;
+        }
+        let last_index = end - 1;
+        let completion = self.commit_marks.iter().find(|m| m.end > last_index)?;
+        let previous = self
+            .commit_marks
+            .iter()
+            .rev()
+            .find(|m| m.end <= start)
+            .map(|m| m.elapsed)
+            .unwrap_or(Duration::ZERO);
+        let duration = completion
+            .elapsed
+            .saturating_sub(previous)
+            .min(Duration::from_secs_f64(SLOW_WORD_MAX_SECS));
+        Some(duration.as_secs_f64() / (end - start) as f64)
+    }
+
     /// 当前跟打区的全部字符及其对/错状态（TUI 全量渲染用）。
     pub fn display(&self) -> Vec<(char, CharStatus)> {
         self.align()
@@ -1010,6 +1235,7 @@ impl Session {
         self.group_snapshot = None;
         self.last_target_failure = None;
         self.input.clear();
+        self.commit_marks.clear();
         if completed == 0 {
             self.resumed_chars = 0;
             return;
@@ -1033,6 +1259,7 @@ impl Session {
     pub fn set_resumed_chars(&mut self, offset: usize) {
         let offset = offset.min(self.original.len());
         self.input.clear();
+        self.commit_marks.clear();
         self.group_start_elapsed = None;
         self.group_snapshot = None;
         self.last_target_failure = None;
@@ -1106,6 +1333,32 @@ impl Session {
         }
         statuses
     }
+}
+
+/// 计算中位数（偶数取下中位与上中位的平均值）。
+fn median(values: &[f64]) -> f64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() / 2;
+    if sorted.is_empty() {
+        0.0
+    } else if sorted.len() % 2 == 0 {
+        (sorted[mid - 1] + sorted[mid]) / 2.0
+    } else {
+        sorted[mid]
+    }
+}
+
+/// 判断 `candidate` 是否比 `existing` 更该保留（错词优先，同类严重度更高者优先）。
+fn drill_word_more_severe(candidate: &DrillWord, existing: &DrillWord) -> bool {
+    let rank = |kind: DrillWordKind| match kind {
+        DrillWordKind::Wrong => 0u8,
+        DrillWordKind::Slow => 1u8,
+    };
+    let candidate_rank = rank(candidate.kind);
+    let existing_rank = rank(existing.kind);
+    candidate_rank < existing_rank
+        || (candidate_rank == existing_rank && candidate.severity > existing.severity)
 }
 
 #[cfg(test)]
@@ -1685,7 +1938,11 @@ mod tests {
 
         assert_eq!(session.completed_groups(), 1, "重试达标后应放行进下一组");
         assert!(session.is_complete());
-        assert_eq!(session.total_strokes(), 10, "最终统计只包含成功重试的 10 击");
+        assert_eq!(
+            session.total_strokes(),
+            10,
+            "最终统计只包含成功重试的 10 击"
+        );
     }
 
     #[test]
@@ -1718,7 +1975,11 @@ mod tests {
         session.type_text_with_strokes_at("二三四五六七八九十", 9, Duration::from_secs(10));
 
         // 预期未达标被阻断（completed_groups 应为 0）
-        assert_eq!(session.completed_groups(), 0, "仅设目标击键且未达标时，绝不能放行");
+        assert_eq!(
+            session.completed_groups(),
+            0,
+            "仅设目标击键且未达标时，绝不能放行"
+        );
         assert!(session.take_target_failure().is_some());
     }
 
@@ -1734,7 +1995,11 @@ mod tests {
         session.type_text_with_strokes_at("二三四五六七八九十", 9, Duration::from_secs(10));
 
         // 预期未达标被阻断（completed_groups 应为 0）
-        assert_eq!(session.completed_groups(), 0, "仅设目标速度且未达标时，绝不能放行");
+        assert_eq!(
+            session.completed_groups(),
+            0,
+            "仅设目标速度且未达标时，绝不能放行"
+        );
         assert!(session.take_target_failure().is_some());
     }
 
@@ -1746,7 +2011,11 @@ mod tests {
 
         // 一次性打完/提交 10 个字，耗时为 0 时绝不能虚构 600,000 WPM 放行！
         session.type_text_with_strokes_at("一二三四五六七八九十", 10, Duration::from_secs(5));
-        assert_eq!(session.completed_groups(), 0, "单次瞬间提交不能虚构速度放行");
+        assert_eq!(
+            session.completed_groups(),
+            0,
+            "单次瞬间提交不能虚构速度放行"
+        );
         assert!(session.take_target_failure().is_some());
     }
 
@@ -1779,8 +2048,14 @@ mod tests {
         );
 
         let stats = session.finish(Duration::from_secs(30));
-        assert_eq!(stats.typed_chars, 10, "本轮跟打统计的 typed_chars 应仅为续打打入的 10 字");
-        assert_eq!(stats.correct_chars, 10, "本轮跟打统计的 correct_chars 应仅为续打打入的 10 字");
+        assert_eq!(
+            stats.typed_chars, 10,
+            "本轮跟打统计的 typed_chars 应仅为续打打入的 10 字"
+        );
+        assert_eq!(
+            stats.correct_chars, 10,
+            "本轮跟打统计的 correct_chars 应仅为续打打入的 10 字"
+        );
         assert!(
             (stats.wpm - 20.0).abs() < 1.0,
             "结算速度应约为 20 WPM，实际为 {:.1}",
@@ -1806,7 +2081,11 @@ mod tests {
         assert_eq!(session.len(), 0);
 
         // 回到组首后，击数与打错事件被剥离，起跑时钟被重置为待机态
-        assert_eq!(session.total_strokes(), 0, "回退到组首应完全剥离组内按键流水");
+        assert_eq!(
+            session.total_strokes(),
+            0,
+            "回退到组首应完全剥离组内按键流水"
+        );
 
         // 用户停顿至 t = 25s 才重新开始打字，并在 1 秒内（t = 26s）迅速打完 10 字（10 击）
         // 若时钟未重置，dur = 26 - 10 = 16s，KPS = 10 / 16 = 0.625 < 8.0（必然被误杀未达标）；
@@ -1814,7 +2093,11 @@ mod tests {
         session.type_text_with_strokes_at("一二三四五", 5, Duration::from_secs(25));
         session.type_text_with_strokes_at("六七八九十", 5, Duration::from_secs(26));
 
-        assert_eq!(session.completed_groups(), 1, "退格回退组首重置计时后，应能顺利达标放行");
+        assert_eq!(
+            session.completed_groups(),
+            1,
+            "退格回退组首重置计时后，应能顺利达标放行"
+        );
         assert!(session.is_complete());
         assert!(session.take_target_failure().is_none());
     }
@@ -1995,7 +2278,9 @@ mod tests {
         // 到达组末长度且存在错字，触发未达标清空并打乱
         assert_eq!(session.completed_groups(), 0);
         assert!(session.input_chars().is_empty());
-        let failure = session.take_target_failure().expect("错字到达组末必须触发未达标");
+        let failure = session
+            .take_target_failure()
+            .expect("错字到达组末必须触发未达标");
         assert!(failure.has_mismatches);
 
         let new_chars: String = session.current_group_target_chars().into_iter().collect();
@@ -2076,7 +2361,10 @@ mod tests {
 
         // 输入正文
         let res2 = session.type_text("你好");
-        assert_eq!(res2.statuses, vec![CharStatus::Correct, CharStatus::Correct]);
+        assert_eq!(
+            res2.statuses,
+            vec![CharStatus::Correct, CharStatus::Correct]
+        );
 
         // 输入闭引号时输入法再次输出成对 “”
         let res3 = session.type_text("“”");
@@ -2094,8 +2382,119 @@ mod tests {
         session.type_text("\"呼，终于回来了。\"松了一口气。");
         assert_eq!(session.input_chars().len(), text.chars().count());
         let statuses = session.original_status();
-        assert!(statuses.iter().all(|(_, s)| *s == Some(CharStatus::Correct)));
+        assert!(
+            statuses
+                .iter()
+                .all(|(_, s)| *s == Some(CharStatus::Correct))
+        );
         assert!(session.is_complete());
     }
-}
 
+    // ---- 赛后专项练习：待练词提取 ----
+
+    #[test]
+    fn extract_drill_words_dedups_repeated_wrong_word_keeping_worst() {
+        let mut session = Session::new("世界世界");
+        let boundaries = vec![(0, 2), (2, 4)];
+        // 第一处「世界」：打错 → 回改 → 打对（2 次错误）
+        session.type_text_at("世X", Duration::from_secs(1));
+        session.backspace_at(Duration::from_secs(2));
+        session.type_text_at("界", Duration::from_secs(3));
+        // 第二处「世界」：打错 1 次
+        session.type_text_at("四界", Duration::from_secs(4));
+
+        let words = session.extract_drill_words(&boundaries);
+        assert_eq!(words.len(), 1, "同一词只保留一条");
+        assert_eq!(words[0].word, "世界");
+        assert_eq!(words[0].kind, DrillWordKind::Wrong);
+        assert_eq!(words[0].severity, 2.0, "应保留错误次数最多的一次");
+    }
+
+    #[test]
+    fn extract_drill_words_marks_slow_word_against_median() {
+        let text = "甲乙丙丁戊己庚辛壬癸子丑";
+        let boundaries: Vec<(usize, usize)> = (0..12).step_by(2).map(|i| (i, i + 2)).collect();
+        let mut session = Session::new(text);
+        // 前 5 个词各 1 秒完成（平均 0.5s/字），第 6 个词用 3 秒（1.5s/字）
+        let words: Vec<String> = text
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(2)
+            .map(|c| c.iter().collect())
+            .collect();
+        for (i, w) in words.iter().enumerate() {
+            let secs = if i < 5 { i + 1 } else { 8 };
+            session.type_text_at(w, Duration::from_secs(secs as u64));
+        }
+
+        let drill = session.extract_drill_words(&boundaries);
+        assert_eq!(drill.len(), 1, "只有明显偏慢的词应被提取");
+        assert_eq!(drill[0].word, "子丑");
+        assert_eq!(drill[0].kind, DrillWordKind::Slow);
+        assert!((drill[0].severity - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn extract_drill_words_skips_slow_detection_when_samples_too_few() {
+        let text = "甲乙丙丁戊己庚辛";
+        let boundaries: Vec<(usize, usize)> = (0..8).step_by(2).map(|i| (i, i + 2)).collect();
+        let mut session = Session::new(text);
+        let words: Vec<String> = text
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(2)
+            .map(|c| c.iter().collect())
+            .collect();
+        // 仅 4 个有效词（< 5），不做慢词提取
+        for (i, w) in words.iter().enumerate() {
+            let secs = if i < 3 { i + 1 } else { 20 };
+            session.type_text_at(w, Duration::from_secs(secs as u64));
+        }
+        assert!(session.extract_drill_words(&boundaries).is_empty());
+    }
+
+    #[test]
+    fn extract_drill_words_caps_single_word_duration_at_five_seconds() {
+        let text = "甲乙丙丁戊己庚辛壬癸子丑";
+        let boundaries: Vec<(usize, usize)> = (0..12).step_by(2).map(|i| (i, i + 2)).collect();
+        let mut session = Session::new(text);
+        let words: Vec<String> = text
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(2)
+            .map(|c| c.iter().collect())
+            .collect();
+        for (i, w) in words.iter().enumerate() {
+            let secs = if i < 5 { i + 1 } else { 100 };
+            session.type_text_at(w, Duration::from_secs(secs as u64));
+        }
+        let drill = session.extract_drill_words(&boundaries);
+        assert_eq!(drill.len(), 1);
+        assert!((drill[0].severity - SLOW_WORD_MAX_SECS / 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn extract_drill_words_filters_pure_punctuation_tokens() {
+        let mut session = Session::new("你，好");
+        let boundaries = vec![(0, 1), (1, 2), (2, 3)];
+        session.type_text_at("你X好", Duration::from_secs(1));
+        assert!(
+            session.extract_drill_words(&boundaries).is_empty(),
+            "纯标点词不应进入待练词"
+        );
+    }
+
+    #[test]
+    fn commit_marks_are_recorded_and_truncated_on_group_rollback() {
+        let text = "一二三四五六七八九十";
+        let mut session = Session::new_gated_with_words_and_size(text, true, &[], 10);
+        session.set_targets(0.0, 100.0);
+        session.type_text_with_strokes_at(text, 10, Duration::from_secs(60));
+        assert!(session.take_target_failure().is_some());
+        assert!(
+            session.commit_marks().is_empty(),
+            "回滚应清理本组的提交标记"
+        );
+        assert!(session.input_chars().is_empty());
+    }
+}

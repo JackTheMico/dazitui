@@ -26,8 +26,8 @@ pub use code_hint::{
 };
 pub use db::{
     ChapterProgress, DbError, DbTask, DbWorker, ErrorRecordItem, GlobalStatsSummary,
-    KeypressRecordItem, MistypedCharStat, MistypedWordStat, SessionHistorySort, SessionRecord,
-    StatsDb, utc_days_now, utc_ymd_from_days,
+    KeypressRecordItem, MistypedCharStat, MistypedWordStat, SessionHistorySort, SessionKind,
+    SessionRecord, StatsDb, utc_days_now, utc_ymd_from_days,
 };
 pub use lttb::lttb_downsample;
 pub use scheme::{
@@ -37,13 +37,14 @@ pub use scheme::{
 };
 pub use segmenter::{WordIndex, WordToken, prewarm_segmenter};
 pub use session::{
-    CharStatus, ErrorPoint, ErrorType, GROUP_SIZE, Session, Stats, TypeResult, chars_match,
-    is_paired_punctuation,
+    CharStatus, CommitMark, DrillWord, DrillWordKind, ErrorPoint, ErrorType, GROUP_SIZE,
+    SLOW_WORD_FACTOR, SLOW_WORD_MAX_SECS, SLOW_WORD_MIN_SAMPLES, Session, Stats, TypeResult,
+    chars_match, is_paired_punctuation,
 };
 pub use settings::{
-    BuiltinProgress, FONT_SIZE_PT, HeatmapLayout, KeyboardMode, RankColumnConfig, RankColumnId,
-    Rgb, Settings, SettingsStore, Theme, ThemePreset, normalize_scheme_to_id,
-    osc_font_size_sequence,
+    BuiltinProgress, FONT_SIZE_PT, HeatmapLayout, KeyboardMode, PROFILE_NAME_MAX_CHARS,
+    RankColumnConfig, RankColumnId, Rgb, Settings, SettingsStore, Theme, ThemePreset,
+    normalize_scheme_to_id, osc_font_size_sequence,
 };
 
 #[cfg(feature = "online")]
@@ -54,11 +55,15 @@ pub use online::client::{
     RankResult, UploadOutcome, today_ymd,
 };
 #[cfg(feature = "online")]
+pub use online::oxcup::{
+    OX_CUP_ARTICLE_BASE_URL, OX_CUP_SCORE_BASE_URL, OxCupArticle, OxCupClient, OxCupScoreEntry,
+    calculate_ox_proof, format_ox_share_text, parse_ox_cup_article_response,
+    parse_ox_cup_leaderboard_response,
+};
+#[cfg(feature = "online")]
 pub use online::protocol::{ProtocolError, build_request, decrypt, encrypt, parse_json};
 #[cfg(feature = "online")]
 pub use online::share::{UploadStats, build_upload_payload, osc52_clipboard, to_upload_stats};
-#[cfg(feature = "online")]
-pub use online::token::{AuthSession, TokenStore};
 #[cfg(feature = "online")]
 pub use online::tigercup::{
     TIGER_BASE_URL, TigerCredentials, TigerCupClient, TigerDraft, TigerDraftStore,
@@ -67,11 +72,7 @@ pub use online::tigercup::{
     parse_tiger_article_response, parse_tiger_leaderboard_response,
 };
 #[cfg(feature = "online")]
-pub use online::oxcup::{
-    OX_CUP_ARTICLE_BASE_URL, OX_CUP_SCORE_BASE_URL, OxCupArticle, OxCupClient, OxCupScoreEntry,
-    calculate_ox_proof, format_ox_share_text, parse_ox_cup_article_response,
-    parse_ox_cup_leaderboard_response,
-};
+pub use online::token::{AuthSession, TokenStore};
 
 /// 赛文：练习/比赛用的文字内容，来自本地文件或 52dazi.cn。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -415,7 +416,10 @@ impl CompetitionType {
 impl Text {
     /// 是否在线赛文（来自 52dazi.cn 或 虎码杯）。在线赛文跟打时禁用重打。
     pub fn is_online(&self) -> bool {
-        matches!(self.source, TextSource::Online { .. } | TextSource::TigerCup)
+        matches!(
+            self.source,
+            TextSource::Online { .. } | TextSource::TigerCup
+        )
     }
 }
 

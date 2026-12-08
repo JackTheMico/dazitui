@@ -692,6 +692,8 @@ impl RankColumnConfig {
 pub struct Settings {
     /// 主题预设。
     pub theme: ThemePreset,
+    /// 跟随系统深色模式：开启后按桌面 color-scheme 自动选择暗色/亮色主题（默认开启）。
+    pub follow_system_theme: bool,
     /// 对照区占比（%）。
     pub reference_ratio: u8,
     /// 粗体开关。
@@ -869,6 +871,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: ThemePreset::CatppuccinMocha,
+            follow_system_theme: true,
             reference_ratio: 62,
             bold: false,
             keyboard_mode: KeyboardMode::Off,
@@ -920,38 +923,148 @@ pub fn osc_font_size_sequence(size: u16) -> String {
     format!("\x1b]50;font_size={size}\x07")
 }
 
+/// 配置档名的最大字符数。
+pub const PROFILE_NAME_MAX_CHARS: usize = 20;
+
 /// 设置文件读写（极简 key=value 格式，无 serde）。
 ///
 /// 文件缺失或损坏时回退到 `Settings::default()`；单个字段损坏仅该字段回退默认。
+///
+/// 配置档：默认配置档直接使用 `path`；具名配置档存放于同目录的
+/// `<文件名>.profiles/<档名>`，当前激活档名记录在 `<文件名>.active_profile`。
 #[derive(Debug, Clone)]
 pub struct SettingsStore {
     path: PathBuf,
+    /// 当前激活的配置档（`None` = 默认配置档）。
+    profile: Option<String>,
 }
 
 impl SettingsStore {
     /// 默认存储路径：遵循跨平台规范（Linux: ~/.config/dazitui/settings，Windows: %APPDATA%/dazitui/settings）。
     pub fn with_default_path() -> Self {
-        Self::new(crate::paths::default_settings_path())
+        let mut store = Self::new(crate::paths::default_settings_path());
+        store.profile = store.read_active_marker();
+        store
     }
 
-    /// 指定路径的存储。
+    /// 指定路径的存储（默认配置档）。
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            profile: None,
+        }
     }
 
-    /// 存储路径。
+    /// 存储路径（默认配置档）。
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    /// 当前配置档名；`None` 表示默认配置档。
+    pub fn profile(&self) -> Option<&str> {
+        self.profile.as_deref()
+    }
+
+    /// 校验并规范化配置档名：去空白、禁止路径分隔符与 `.`/`..`，超长截断。
+    /// 空串或非法名返回 `None`。
+    pub fn sanitize_profile_name(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            return None;
+        }
+        if trimmed.contains(['/', '\\']) {
+            return None;
+        }
+        Some(trimmed.chars().take(PROFILE_NAME_MAX_CHARS).collect())
+    }
+
+    /// 具名配置档的存放目录：`<基名>.profiles/`。
+    fn profiles_dir(&self) -> PathBuf {
+        let mut name = self
+            .path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| "settings".into());
+        name.push(".profiles");
+        self.path.with_file_name(name)
+    }
+
+    /// 当前激活配置档的落盘路径（默认档即 `path`）。
+    pub fn active_path(&self) -> PathBuf {
+        match &self.profile {
+            Some(name) => self.profiles_dir().join(name),
+            None => self.path.clone(),
+        }
+    }
+
+    /// 当前激活配置档的标记文件路径：`<基名>.active_profile`。
+    fn marker_path(&self) -> PathBuf {
+        let mut name = self
+            .path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| "settings".into());
+        name.push(".active_profile");
+        self.path.with_file_name(name)
+    }
+
+    /// 读取已持久化的激活档名；缺失或非法时视为默认档。
+    fn read_active_marker(&self) -> Option<String> {
+        let raw = std::fs::read_to_string(self.marker_path()).ok()?;
+        Self::sanitize_profile_name(&raw)
+    }
+
+    /// 列出已存在的具名配置档（按名称排序）。
+    pub fn list_profiles(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        let Ok(entries) = std::fs::read_dir(self.profiles_dir()) else {
+            return names;
+        };
+        for entry in entries.flatten() {
+            if !entry.path().is_file() {
+                continue;
+            }
+            if let Ok(name) = entry.file_name().into_string() {
+                if !name.is_empty() {
+                    names.push(name);
+                }
+            }
+        }
+        names.sort();
+        names
+    }
+
+    /// 切换激活配置档并持久化标记；`None` 或空串切回默认档。
+    pub fn set_profile(&mut self, name: Option<&str>) -> io::Result<()> {
+        let name = name.and_then(Self::sanitize_profile_name);
+        let marker = self.marker_path();
+        match &name {
+            Some(n) => {
+                if let Some(parent) = marker.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&marker, n)?;
+            }
+            None => match std::fs::remove_file(&marker) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            },
+        }
+        self.profile = name;
+        Ok(())
+    }
+
     /// 保存设置（自动创建父目录）。
     pub fn save(&self, settings: &Settings) -> io::Result<()> {
-        if let Some(parent) = self.path.parent() {
+        let path = self.active_path();
+        if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let mut content = format!(
-            "theme={}\nreference_ratio={}\nbold={}\nkeyboard_mode={}\nscheme={}\ninput_method={}\nheatmap_layout={}\ngroup_size={}\ncode_hint={}\nmonitor_scheme={}\nrank_columns={}\ntarget_kps={}\ntarget_wpm={}\nretry_shuffle={}\n",
+            "theme={}\nfollow_system_theme={}\nreference_ratio={}\nbold={}\nkeyboard_mode={}\nscheme={}\ninput_method={}\nheatmap_layout={}\ngroup_size={}\ncode_hint={}\nmonitor_scheme={}\nrank_columns={}\ntarget_kps={}\ntarget_wpm={}\nretry_shuffle={}\n",
             settings.theme.as_str(),
+            settings.follow_system_theme,
             settings.reference_ratio,
             settings.bold,
             settings.keyboard_mode.as_str(),
@@ -966,8 +1079,8 @@ impl SettingsStore {
             settings.target_wpm,
             settings.retry_shuffle,
         );
-        for (scheme, path) in &settings.scheme_dict_paths {
-            content.push_str(&format!("scheme_dict.{}={}\n", scheme, path));
+        for (scheme, dict_path) in &settings.scheme_dict_paths {
+            content.push_str(&format!("scheme_dict.{}={}\n", scheme, dict_path));
         }
         for (name, p) in &settings.builtin_progress {
             content.push_str(&format!(
@@ -975,13 +1088,13 @@ impl SettingsStore {
                 name, p.completed_groups, p.group_size
             ));
         }
-        std::fs::write(&self.path, content)
+        std::fs::write(&path, content)
     }
 
     /// 读取设置；文件缺失或损坏回退默认值。
     pub fn load(&self) -> Settings {
         let mut settings = Settings::default();
-        let Ok(raw) = std::fs::read_to_string(&self.path) else {
+        let Ok(raw) = std::fs::read_to_string(self.active_path()) else {
             return settings;
         };
         let mut has_scheme_line = false;
@@ -1024,6 +1137,7 @@ impl SettingsStore {
                         settings.reference_ratio = Settings::clamp_ratio(ratio);
                     }
                 }
+                "follow_system_theme" => settings.follow_system_theme = value == "true",
                 "bold" => settings.bold = value == "true",
                 "code_hint" => settings.code_hint = value == "true",
                 "monitor_scheme" => settings.monitor_scheme = value == "true",
@@ -1184,7 +1298,10 @@ mod tests {
             ThemePreset::parse("solarized"),
             Some(ThemePreset::SolarizedLight)
         );
-        assert_eq!(ThemePreset::parse("latte"), Some(ThemePreset::CatppuccinLatte));
+        assert_eq!(
+            ThemePreset::parse("latte"),
+            Some(ThemePreset::CatppuccinLatte)
+        );
         assert_eq!(ThemePreset::parse("monokai"), None);
         assert_eq!(ThemePreset::parse(""), None);
     }
@@ -1197,7 +1314,10 @@ mod tests {
             ThemePreset::CatppuccinMocha.prev(),
             ThemePreset::SolarizedLight
         );
-        assert_eq!(ThemePreset::SolarizedLight.next(), ThemePreset::CatppuccinMocha);
+        assert_eq!(
+            ThemePreset::SolarizedLight.next(),
+            ThemePreset::CatppuccinMocha
+        );
         assert_eq!(ThemePreset::Cyberpunk.prev(), ThemePreset::CatppuccinMocha);
     }
 
@@ -1220,7 +1340,14 @@ mod tests {
         for p in light {
             let t = Theme::preset(p);
             for c in [
-                t.text, t.correct, t.wrong, t.accent, t.warn, t.muted, t.hand_left, t.hand_right,
+                t.text,
+                t.correct,
+                t.wrong,
+                t.accent,
+                t.warn,
+                t.muted,
+                t.hand_left,
+                t.hand_right,
                 t.hand_two,
             ] {
                 let lum = (c.0 as u32 * 299 + c.1 as u32 * 587 + c.2 as u32 * 114) / 1000;
@@ -1274,6 +1401,7 @@ mod tests {
         );
         let s = Settings {
             theme: ThemePreset::Dracula,
+            follow_system_theme: false,
             reference_ratio: 70,
             bold: true,
             keyboard_mode: KeyboardMode::Staggered,
@@ -1595,6 +1723,25 @@ mod tests {
     }
 
     #[test]
+    fn store_follow_system_theme_roundtrip() {
+        let store = SettingsStore::new(temp_path("follow_system_theme"));
+        let off = Settings {
+            follow_system_theme: false,
+            ..Default::default()
+        };
+        store.save(&off).unwrap();
+        assert!(!store.load().follow_system_theme);
+
+        // 缺省（文件不存在/旧配置）默认开启跟随。
+        assert!(
+            SettingsStore::new(temp_path("follow_system_theme_missing"))
+                .load()
+                .follow_system_theme
+        );
+        let _ = std::fs::remove_file(store.path());
+    }
+
+    #[test]
     fn builtin_progress_roundtrip() {
         let store = SettingsStore::new(temp_path("builtin_progress_roundtrip"));
         let mut s = Settings::default();
@@ -1668,10 +1815,7 @@ mod tests {
         let mut s = Settings::default();
         s.monitor_scheme = false;
         store.save(&s).unwrap();
-        assert!(
-            !store.load().monitor_scheme,
-            "关闭后存储应保留 false"
-        );
+        assert!(!store.load().monitor_scheme, "关闭后存储应保留 false");
         let mut s2 = store.load();
         s2.monitor_scheme = true;
         store.save(&s2).unwrap();
@@ -1772,9 +1916,15 @@ mod tests {
         // 越界钳制到边界
         assert_eq!(Settings::clamp_target(35.0, Settings::TARGET_KPS_MAX), 30.0);
         assert_eq!(Settings::clamp_target(-1.0, Settings::TARGET_KPS_MAX), 0.0);
-        assert_eq!(Settings::clamp_target(999.0, Settings::TARGET_WPM_MAX), 500.0);
+        assert_eq!(
+            Settings::clamp_target(999.0, Settings::TARGET_WPM_MAX),
+            500.0
+        );
         // 非有限值归零，负零归一（避免写入 "-0"）
-        assert_eq!(Settings::clamp_target(f64::NAN, Settings::TARGET_KPS_MAX), 0.0);
+        assert_eq!(
+            Settings::clamp_target(f64::NAN, Settings::TARGET_KPS_MAX),
+            0.0
+        );
         assert_eq!(
             Settings::clamp_target(f64::INFINITY, Settings::TARGET_KPS_MAX),
             0.0
@@ -1808,7 +1958,10 @@ mod tests {
             Settings::parse_target("abc", Settings::TARGET_KPS_MAX),
             None
         );
-        assert_eq!(Settings::parse_target("4.3abc", Settings::TARGET_KPS_MAX), None);
+        assert_eq!(
+            Settings::parse_target("4.3abc", Settings::TARGET_KPS_MAX),
+            None
+        );
         assert_eq!(
             Settings::parse_target("nan", Settings::TARGET_KPS_MAX),
             None
@@ -1914,5 +2067,65 @@ mod tests {
         let _ = std::fs::remove_file(store.path());
         let _ = std::fs::remove_file(store_old.path());
     }
-}
 
+    #[test]
+    fn profile_switch_persists_and_isolates_settings() {
+        let base = temp_path("profile-base");
+        let mut store = SettingsStore::new(base.clone());
+
+        let mut a = Settings::default();
+        a.reference_ratio = 40;
+        store.save(&a).unwrap();
+
+        // 新建配置档「工作」并写入独立设置。
+        store.set_profile(Some("工作")).unwrap();
+        let mut b = Settings::default();
+        b.reference_ratio = 70;
+        store.save(&b).unwrap();
+        assert_eq!(store.load().reference_ratio, 70);
+        assert_eq!(store.profile(), Some("工作"));
+        assert_eq!(store.list_profiles(), vec!["工作".to_string()]);
+
+        // 切回默认档：读到默认档的设置。
+        store.set_profile(None).unwrap();
+        assert_eq!(store.load().reference_ratio, 40);
+        assert_eq!(store.profile(), None);
+
+        // 标记文件持久化：新 store 从默认路径读取激活档名（此处直接验证 marker 内容）。
+        assert!(!store.marker_path().exists());
+
+        let _ = std::fs::remove_file(base);
+        let _ = std::fs::remove_dir_all(store.profiles_dir());
+        let _ = std::fs::remove_file(store.marker_path());
+    }
+
+    #[test]
+    fn profile_marker_restored_by_store_and_name_sanitized() {
+        let base = temp_path("profile-marker");
+        let mut store = SettingsStore::new(base.clone());
+        store.set_profile(Some("  写作 ")).unwrap();
+        assert_eq!(store.profile(), Some("写作"));
+
+        // 重新构造（模拟重启）：标记文件应恢复激活档。
+        let reloaded = SettingsStore {
+            path: base.clone(),
+            profile: SettingsStore::new(base.clone()).read_active_marker(),
+        };
+        assert_eq!(reloaded.profile(), Some("写作"));
+
+        // 非法档名：含路径分隔符/空串均回退默认档。
+        assert_eq!(SettingsStore::sanitize_profile_name("a/b"), None);
+        assert_eq!(SettingsStore::sanitize_profile_name("  "), None);
+        assert_eq!(
+            SettingsStore::sanitize_profile_name("x".repeat(30).as_str())
+                .unwrap()
+                .chars()
+                .count(),
+            PROFILE_NAME_MAX_CHARS
+        );
+
+        let _ = std::fs::remove_file(base);
+        let _ = std::fs::remove_dir_all(store.profiles_dir());
+        let _ = std::fs::remove_file(store.marker_path());
+    }
+}
