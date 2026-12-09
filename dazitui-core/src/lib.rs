@@ -186,6 +186,9 @@ pub enum BuiltinSet {
     /// 空明码一击字：前 1500 常用字中「一击上屏」的单字（455 字，按词频排序）。
     /// 编码与手区取方案当前词库 + `km_chord_model` 的一次并击反推结果，排除需按空格的字。
     KongmingOneHitChars,
+    /// 虎码简词：虎码官方简词词库 `tigress_simp_ci` 的全部词条（3134 词，按权重降序）。
+    /// 一码词 26 条、二码词 63 条、三码词 3045 条；编码提示由当前方案词库反查。
+    TigerSimpleWords,
 }
 
 impl BuiltinSet {
@@ -201,6 +204,7 @@ impl BuiltinSet {
             Self::KongmingOneHitWords => "空明码一击词",
             Self::KongmingAllOneHitWords => "空明码全库一击词",
             Self::KongmingOneHitChars => "空明码一击字",
+            Self::TigerSimpleWords => "虎码简词",
         }
     }
 
@@ -213,6 +217,7 @@ impl BuiltinSet {
                 | Self::CommonWordsHou
                 | Self::KongmingOneHitWords
                 | Self::KongmingAllOneHitWords
+                | Self::TigerSimpleWords
         )
     }
 
@@ -237,6 +242,7 @@ impl BuiltinSet {
             Self::KongmingOneHitWords => include_str!("../data/kongming-1hit-words.txt"),
             Self::KongmingAllOneHitWords => include_str!("../data/kongming-all-1hit-words.txt"),
             Self::KongmingOneHitChars => include_str!("../data/kongming-1hit-chars.txt"),
+            Self::TigerSimpleWords => include_str!("../data/tiger-simple-words.txt"),
         }
     }
 
@@ -285,7 +291,7 @@ impl BuiltinSet {
 }
 
 /// 所有内置赛文，按功能栏展示顺序。
-pub const BUILTIN_SETS: [BuiltinSet; 9] = [
+pub const BUILTIN_SETS: [BuiltinSet; 10] = [
     BuiltinSet::CommonCharsQian,
     BuiltinSet::CommonCharsZhong,
     BuiltinSet::CommonCharsHou,
@@ -295,6 +301,7 @@ pub const BUILTIN_SETS: [BuiltinSet; 9] = [
     BuiltinSet::KongmingOneHitWords,
     BuiltinSet::KongmingAllOneHitWords,
     BuiltinSet::KongmingOneHitChars,
+    BuiltinSet::TigerSimpleWords,
 ];
 
 /// 载入内置赛文：内容为纯字符串（已去除换行）。
@@ -890,6 +897,7 @@ mod tests {
             BuiltinSet::CommonWordsHou,
             BuiltinSet::KongmingOneHitWords,
             BuiltinSet::KongmingAllOneHitWords,
+            BuiltinSet::TigerSimpleWords,
         ] {
             let text = load_builtin_text(set);
             assert!(
@@ -957,6 +965,7 @@ mod tests {
                     | BuiltinSet::CommonWordsHou
                     | BuiltinSet::KongmingOneHitWords
                     | BuiltinSet::KongmingAllOneHitWords
+                    | BuiltinSet::TigerSimpleWords
             );
             assert_eq!(set.is_words(), expected, "{} is_words 不正确", set.name());
         }
@@ -1011,6 +1020,33 @@ mod tests {
         }
         assert_eq!(words[0], "就是", "首词应为方案词频最高的「就是」");
         assert_eq!(set.name(), "空明码全库一击词");
+        assert!(set.is_words());
+    }
+
+    #[test]
+    fn tiger_simple_words_content_shape() {
+        // 虎码简词：3134 词、无重复、均为 2~3 字纯中文词、按权重降序首词「那个」。
+        let set = BuiltinSet::TigerSimpleWords;
+        let words: Vec<&str> = set
+            .content()
+            .trim_end_matches(['\n', '\r'])
+            .split('，')
+            .collect();
+        assert_eq!(words.len(), 3134, "虎码简词应为 3134 词");
+        let mut sorted = words.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), words.len(), "虎码简词不应有重复");
+        for w in &words {
+            let n = w.chars().count();
+            assert!(
+                (2..=3).contains(&n) && !w.chars().any(|c| c.is_ascii_alphanumeric()),
+                "虎码简词含非法条目: {}",
+                w
+            );
+        }
+        assert_eq!(words[0], "那个", "首词应为权重最高的「那个」");
+        assert_eq!(set.name(), "虎码简词");
         assert!(set.is_words());
     }
 

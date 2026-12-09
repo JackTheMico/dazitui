@@ -12517,7 +12517,7 @@ mod tests {
 
     #[test]
     fn builtin_sets_in_order() {
-        assert_eq!(BUILTIN_SETS.len(), 9);
+        assert_eq!(BUILTIN_SETS.len(), 10);
         assert_eq!(BUILTIN_SETS[0].name(), "常用单字前五百");
         assert_eq!(BUILTIN_SETS[1].name(), "常用单字中五百");
         assert_eq!(BUILTIN_SETS[2].name(), "常用单字后五百");
@@ -12527,6 +12527,7 @@ mod tests {
         assert_eq!(BUILTIN_SETS[6].name(), "空明码一击词");
         assert_eq!(BUILTIN_SETS[7].name(), "空明码全库一击词");
         assert_eq!(BUILTIN_SETS[8].name(), "空明码一击字");
+        assert_eq!(BUILTIN_SETS[9].name(), "虎码简词");
     }
 
     #[test]

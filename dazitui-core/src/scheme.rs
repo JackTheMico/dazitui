@@ -62,6 +62,13 @@ pub struct SchemeDict {
     ///   必须取长度 >= 2 的码（否则解码走错切分，如「个人」拼 `jgj` 出「佝」）；
     /// - 末尾恒定计一次提交键（空格；非首选时为选重键 `;` / `'` / 数字）。
     sentence_mode: bool,
+    /// 是否为「虎词整句」方案：词优先提示。
+    ///
+    /// 与虎整句默认的「击数最少」不同，该方案按使用习惯优先展示词码：
+    /// 1) 有 1~3 码简词就用简词；2) 否则有整词码就用整词码；
+    /// 3) 同类别内按候选位次（少选重）再按码长择优；4) 都没有才退回单字连续码。
+    /// 由 `load_from_file` 依据 schema_id `tigress_lm` / 方案名含「虎词」自动判定。
+    word_first_hint: bool,
     /// `speller/alphabet` 含 `;`：第 2 候选以 `;` 选重（虎整句、万象虎均如此）。
     select_semicolon: bool,
     /// `speller/alphabet` 含 `'`：第 3 候选以 `'` 选重（虎整句）。
@@ -586,6 +593,29 @@ impl SchemeDict {
         schema_name.is_some_and(|n| n.contains("整句"))
     }
 
+    /// 判定是否为「虎词整句」方案：命中 `schema_id: tigress_lm` 或方案名含「虎词」。
+    ///
+    /// 该方案沿用整句的连续码模型，但词提改为「词优先」：简词 > 词语 > 少选重 > 单字。
+    fn detect_word_first_hint(
+        schema_doc: Option<&YamlValue>,
+        schema_name: Option<&str>,
+        schema_stem: &str,
+    ) -> bool {
+        if let Some(doc) = schema_doc {
+            let schema_id = doc
+                .get("schema/schema_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if schema_id == "tigress_lm" {
+                return true;
+            }
+        }
+        if schema_stem == "tigress_lm" {
+            return true;
+        }
+        schema_name.is_some_and(|n| n.contains("虎词"))
+    }
+
     /// 读取 `speller/alphabet`，判断 `;` 与 `'` 是否可作为选重键（ADR 0014 D2）。
     ///
     /// 虎整句 alphabet 为 `zyxwvutsrqponmlkjihgfedcba;';0123456789~` → 两者皆可；
@@ -741,7 +771,12 @@ impl SchemeDict {
                 schema_stem,
                 algebra.is_some(),
             );
-            let need_index = four_auto_commit || is_pure_chord;
+            let word_first_hint = Self::detect_word_first_hint(
+                schema_doc.as_ref(),
+                schema_name.as_deref(),
+                schema_stem,
+            );
+            let need_index = four_auto_commit || is_pure_chord || word_first_hint;
             let dict_names = Self::extract_schema_dictionary_candidates(schema_doc.as_ref(), schema_stem);
 
             let mut candidate_dicts = Vec::new();
@@ -770,6 +805,7 @@ impl SchemeDict {
                 schema_name.as_deref(),
                 schema_stem,
             );
+            dict.word_first_hint = word_first_hint;
             let (semi, apo) =
                 Self::read_select_keys(schema_doc.as_ref(), four_auto_commit && !dict.sentence_mode);
             dict.select_semicolon = semi;
@@ -777,8 +813,8 @@ impl SchemeDict {
             dict.max_select_rank = Self::read_max_select_rank(schema_doc.as_ref());
             if dict.four_auto_commit {
                 dict.prefix_commit_codes.clear();
-            } else if !dict.pure_chord {
-                // 反查索引服务于定长形码与纯并击方案的首选/选重判定（ADR 0013 / ADR 0018），其余方案释放内存。
+            } else if !dict.pure_chord && !dict.word_first_hint {
+                // 反查索引服务于定长形码、纯并击与虎词整句的首选/选重判定（ADR 0013 / ADR 0018），其余方案释放内存。
                 dict.clear_code_index();
             }
             if let Some(alg) = algebra {
@@ -819,10 +855,17 @@ impl SchemeDict {
             }
             None => Self::detect_four_auto_commit(None, None, stem, false),
         };
+        let guess_word_first = match &companion {
+            Some((doc, name, _)) => {
+                Self::detect_word_first_hint(doc.as_ref(), name.as_deref(), stem)
+            }
+            None => Self::detect_word_first_hint(None, None, stem),
+        };
 
         // 加载词典文本（含 import_tables 导入的兄弟词典合并）
         let mut visited = HashSet::new();
-        let mut dict = Self::load_dict_with_imports(path, &mut visited, guess_four)?;
+        let mut dict =
+            Self::load_dict_with_imports(path, &mut visited, guess_four || guess_word_first)?;
 
         // 绑定同目录同名 schema.yaml 的指法规则与方案名
         if let Some((doc, name, rules)) = companion {
@@ -842,6 +885,8 @@ impl SchemeDict {
                 dict.chord_algebra.is_some(),
             );
             dict.sentence_mode = Self::detect_sentence_mode(doc.as_ref(), name.as_deref(), stem);
+            dict.word_first_hint =
+                Self::detect_word_first_hint(doc.as_ref(), name.as_deref(), stem);
             let (semi, apo) = Self::read_select_keys(
                 doc.as_ref(),
                 dict.four_auto_commit && !dict.sentence_mode,
@@ -860,8 +905,10 @@ impl SchemeDict {
                 dict.chord_algebra.is_some(),
             );
             dict.sentence_mode = Self::detect_sentence_mode(None, dict.name.as_deref(), stem);
+            dict.word_first_hint =
+                Self::detect_word_first_hint(None, dict.name.as_deref(), stem);
         }
-        if dict.four_auto_commit || dict.pure_chord {
+        if dict.four_auto_commit || dict.pure_chord || dict.word_first_hint {
             if dict.four_auto_commit {
                 dict.prefix_commit_codes.clear();
             }
@@ -893,6 +940,8 @@ impl SchemeDict {
         }
         reloaded.pure_chord = self.pure_chord;
         reloaded.four_auto_commit = self.four_auto_commit;
+        reloaded.sentence_mode = self.sentence_mode;
+        reloaded.word_first_hint = self.word_first_hint;
         reloaded.select_semicolon = self.select_semicolon;
         reloaded.select_apostrophe = self.select_apostrophe;
         reloaded.max_select_rank = self.max_select_rank;
@@ -1204,6 +1253,9 @@ impl SchemeDict {
     fn build_hint_for_word(&self, word: &str) -> CodeHint {
         // 变长整句方案（虎整句）走 ADR 0014 的连续码模型，优先级高于定长形码。
         if self.sentence_mode {
+            if self.word_first_hint {
+                return self.build_hint_for_word_word_first(word);
+            }
             return self.build_hint_for_word_sentence(word);
         }
         // 定长形码（万象虎等）走 ADR 0013 的「确定性优先」择优，与其他方案的击数模型不同。
@@ -1662,6 +1714,61 @@ impl SchemeDict {
             strokes,
             is_oov: false,
             rank,
+        }
+    }
+
+    /// 「虎词整句」的词优先提示。
+    ///
+    /// 优先级：简词（1~3 码）> 整词码（4 码）> 少选重 > 单字连续码。
+    /// 同类内先比候选位次、再比码长；整词码即使需要选重也优先于单字，
+    /// 这是与默认「击数最少」模型（ADR 0014）的关键差异。
+    fn build_hint_for_word_word_first(&self, word: &str) -> CodeHint {
+        // 1. 整词码择优：(类别, 位次, 码长, 码)。类别 0 = 简词，1 = 普通词语。
+        let mut best: Option<(u8, u8, u32, String)> = None;
+        if let Some(codes) = self.word_to_codes.get(word) {
+            for c in codes {
+                let len = Self::four_code_len(c);
+                let category = u8::from(len > 3);
+                let (rank, _) = self.code_rank(c, word).unwrap_or((1, 1));
+                let better = match &best {
+                    None => true,
+                    Some(b) => (category, rank, len) < (b.0, b.1, b.2),
+                };
+                if better {
+                    best = Some((category, rank, len, c.clone()));
+                }
+            }
+        }
+
+        if let Some((_, rank, len, code)) = best {
+            let strokes = len + 1;
+            return CodeHint {
+                word: word.to_string(),
+                code: self.mark_commit_key(&code, strokes, rank),
+                strokes,
+                is_oov: false,
+                rank,
+            };
+        }
+
+        // 2. 没有整词条：退回单字连续码（保持 ADR 0014 的一码段约束）。
+        if let Some(code) = self.sentence_continuous_code(word) {
+            let strokes = Self::four_code_len(&code) + 1;
+            return CodeHint {
+                word: word.to_string(),
+                code: self.mark_commit_key(&code, strokes, 1),
+                strokes,
+                is_oov: false,
+                rank: 1,
+            };
+        }
+
+        CodeHint {
+            word: word.to_string(),
+            code: String::new(),
+            strokes: 0,
+            is_oov: true,
+            rank: 1,
         }
     }
 
@@ -3949,6 +4056,60 @@ algebra:
     }
 
     #[test]
+    fn word_first_hint_prefers_simple_word_then_word_then_chars() {
+        // 虎词整句：简词 > 词语 > 少选重 > 单字。
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("dazitui_wf_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let schema = dir.join("tigress_lm.schema.yaml");
+        let dict = dir.join("tigress_lm.codes.txt");
+        let schema_content = "schema:\n  name: 虎词整句\n  schema_id: tigress_lm\nspeller:\n  alphabet: \"abcdefghijklmnopqrstuvwxyz;'\"\ntranslator:\n  dictionary: tigress_lm\n";
+        fs::write(&schema, schema_content).unwrap();
+        fs::write(
+            &dict,
+            "我\tt\n我们\tt\n你\tn\n现在\tn\n现在\tneng\n测\tc\n试\ts\n测试\tcshi\n",
+        )
+        .unwrap();
+
+        let loaded = SchemeDict::load_from_file(&schema).expect("加载虎词整句测试方案");
+        let hints = loaded.build_code_hints(&[
+            "我们".to_string(),
+            "现在".to_string(),
+            "测试".to_string(),
+            "我你".to_string(),
+        ]);
+        // 我们/现在的简词均为 1 码，但位次是 2 → 用分号选重，仍优先于全码。
+        assert_eq!(hints[0].code, "t;");
+        assert_eq!(hints[0].rank, 2);
+        assert_eq!(hints[1].code, "n;");
+        assert_eq!(hints[1].rank, 2);
+        // 无简词但有四码整词：整词优先于更短的单字连续码。
+        assert_eq!(hints[2].code, "cshi\u{2423}");
+        assert_eq!(hints[2].strokes, 5);
+        // 没有整词条：退回单字连续码。
+        assert_eq!(hints[3].code, "tn\u{2423}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_sentence_hint_keeps_shortest_path() {
+        // 回归：非「虎词」的整句方案（原虎整句）仍按最少击数，不因整词存在而强制用词。
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("dazitui_wf_reg_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let schema = dir.join("tiger_sentence.schema.yaml");
+        let dict = dir.join("tiger_sentence.codes.txt");
+        let schema_content = "schema:\n  name: 虎整句\n  schema_id: tiger_sentence\nspeller:\n  alphabet: \"abcdefghijklmnopqrstuvwxyz;'\"\ntranslator:\n  dictionary: tiger_sentence\n";
+        fs::write(&schema, schema_content).unwrap();
+        fs::write(&dict, "测\tc\n试\ts\n测试\tcshi\n").unwrap();
+
+        let loaded = SchemeDict::load_from_file(&schema).expect("加载虎整句测试方案");
+        let hints = loaded.build_code_hints(&["测试".to_string()]);
+        assert_eq!(hints[0].code, "cs\u{2423}", "原虎整句仍取击数最少的连续码");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn non_pure_chord_scheme_keeps_per_codeunit_counting() {
         // yoyo-pure-km 等非纯并击方案：每个逻辑码元计 1 击，且不会被误判为 pure_chord。
         // 用自带长码规则缺失的 schema 验证回退行为。
@@ -4200,4 +4361,5 @@ algebra:
         assert_eq!(strokes, 3 + 4 + 4);
         assert_eq!(keys, vec!["j", "c", "Space", "w", "m", "p", "Space", "i", "g", "q", "e"]);
     }
+
 }
