@@ -3992,13 +3992,39 @@ fn run_tui(app: App) -> io::Result<()> {
     result
 }
 
+fn poll_input(timeout: Duration) -> io::Result<Option<Event>> {
+    poll_input_with(timeout, |wait| {
+        if event::poll(wait)? {
+            event::read().map(Some)
+        } else {
+            Ok(None)
+        }
+    })
+}
+
+/// Windows 会同时报告按下和松开。跳过松键，但保留长按连发和非键盘事件。
+fn poll_input_with(
+    timeout: Duration,
+    mut read: impl FnMut(Duration) -> io::Result<Option<Event>>,
+) -> io::Result<Option<Event>> {
+    let mut wait = timeout;
+    while let Some(event) = read(wait)? {
+        if !event.is_key_release() {
+            return Ok(Some(event));
+        }
+        // 只检查已经排队的事件，避免松键后再次等待整个超时。
+        wait = Duration::ZERO;
+    }
+    Ok(None)
+}
+
 /// 在收到单个字符事件后，迅速清空 crossterm 事件缓冲区中紧随其后的可打印字符（例如输入法整词上屏 "怎么"）。
 fn drain_pending_chars(first_char: char) -> io::Result<(String, Option<KeyEvent>)> {
     let mut text = String::new();
     text.push(first_char);
     let mut pending_key = None;
-    while event::poll(Duration::ZERO)? {
-        if let Event::Key(next_key) = event::read()? {
+    while let Some(event) = poll_input(Duration::ZERO)? {
+        if let Event::Key(next_key) = event {
             if is_quit(next_key) {
                 return Ok((text, Some(next_key)));
             }
@@ -4041,10 +4067,10 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> io::Resu
             } else {
                 Duration::from_millis(100)
             };
-            if !event::poll(poll_timeout)? {
+            let Some(event) = poll_input(poll_timeout)? else {
                 continue;
-            }
-            event::read()?
+            };
+            event
         };
         match event_to_process {
             Event::Key(key) => {
@@ -12076,8 +12102,57 @@ fn group_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyEventKind;
     use dazitui_core::{CompetitionType, TextSource, ThemePreset};
     use std::fs;
+
+    fn key_event(code: KeyCode, kind: KeyEventKind) -> Event {
+        Event::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind))
+    }
+
+    #[test]
+    fn down_tap_yields_one_event_without_waiting_again_after_release() {
+        let press = key_event(KeyCode::Down, KeyEventKind::Press);
+        let release = key_event(KeyCode::Down, KeyEventKind::Release);
+        let mut events = [press.clone(), release].into_iter();
+        let timeout = Duration::from_millis(100);
+        let mut waits = Vec::new();
+        let mut read = |wait| {
+            waits.push(wait);
+            Ok(events.next())
+        };
+
+        assert_eq!(poll_input_with(timeout, &mut read).unwrap(), Some(press));
+        assert_eq!(poll_input_with(timeout, &mut read).unwrap(), None);
+        assert_eq!(waits, [timeout, timeout, Duration::ZERO]);
+    }
+
+    #[test]
+    fn queued_input_skips_releases_but_keeps_repeats_and_non_key_events() {
+        let press = key_event(KeyCode::Char('a'), KeyEventKind::Press);
+        let repeat = key_event(KeyCode::Char('a'), KeyEventKind::Repeat);
+        let paste = Event::Paste("你好".into());
+        let mut events = [
+            press.clone(),
+            repeat.clone(),
+            key_event(KeyCode::Char('a'), KeyEventKind::Release),
+            key_event(KeyCode::Enter, KeyEventKind::Release),
+            paste.clone(),
+        ]
+        .into_iter();
+        let mut read = |wait| {
+            assert_eq!(wait, Duration::ZERO);
+            Ok(events.next())
+        };
+
+        for expected in [press, repeat, paste] {
+            assert_eq!(
+                poll_input_with(Duration::ZERO, &mut read).unwrap(),
+                Some(expected)
+            );
+        }
+        assert_eq!(poll_input_with(Duration::ZERO, &mut read).unwrap(), None);
+    }
 
     fn temp_dir(suffix: &str) -> PathBuf {
         let stamp = std::time::SystemTime::now()
